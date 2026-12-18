@@ -11,7 +11,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-DEFAULT_QUIZZY_DIR = Path(__file__).resolve().parent.parent / "QUIZZY"
+_BUNDLED_ASSETS_DIR = Path(__file__).resolve().parent / "quizzy_assets"
+_SIBLING_QUIZZY_DIR = Path(__file__).resolve().parent.parent / "QUIZZY"
+DEFAULT_QUIZZY_DIR = _BUNDLED_ASSETS_DIR if (_BUNDLED_ASSETS_DIR / "style.css").is_file() else _SIBLING_QUIZZY_DIR
 INLINE_IMG_SRC_RE = re.compile(r'<img\b[^>]*\bsrc\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
 
 CSS_FILES = [
