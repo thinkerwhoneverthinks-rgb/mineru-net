@@ -23,11 +23,13 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+import fitz  # PyMuPDF
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from ai_repair import audit_and_repair_output, audit_quizzy_json, load_dotenv
+from ai_repair import _build_pdf_anchor_index, _merge_repairs_into_file, audit_and_repair_output, audit_quizzy_json, load_dotenv
 from convert_to_quizzy import DEFAULT_RULES, convert_mineru_dir, deep_merge_rules
 from render_quizzy_html import write_question_cafe_html
 from telegram_bot.gemini_verifier import GeminiVerifier
@@ -153,6 +155,7 @@ def process_single_pdf(
     gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
     flaw_changes = 0
     deep_changes = 0
+    missing_diags_map: dict[int, dict[str, Any]] = {}
     ai_note = ""
 
     if gemini_key:
@@ -164,7 +167,7 @@ def process_single_pdf(
             on_status=lambda m: _emit_status(status_file, m),
         )
         try:
-            flaw_changes = verifier.run_flaw_and_tail_pass(
+            flaw_changes, flaw_missing = verifier.run_flaw_and_tail_pass(
                 pdf_path=pdf_path,
                 quizzy_json=quizzy_json,
                 audit_report=before_report,
@@ -172,6 +175,8 @@ def process_single_pdf(
                 repairs_path=repairs_path,
                 tmp_dir=tmp_dir,
             )
+            for md in flaw_missing:
+                missing_diags_map[int(md["q_num"])] = md
             if flaw_changes > 0:
                 json_path, quizzy_json, warnings = convert_mineru_dir(
                     input_dir=ocr_dir,
@@ -183,7 +188,7 @@ def process_single_pdf(
                 )
 
             if mode == "deep":
-                deep_changes = verifier.run_deep_page_verification(
+                deep_changes, deep_missing = verifier.run_deep_page_verification(
                     pdf_path=pdf_path,
                     ocr_dir=ocr_dir,
                     quizzy_json=quizzy_json,
@@ -191,6 +196,8 @@ def process_single_pdf(
                     tmp_dir=tmp_dir,
                     pages_per_batch=pages_per_batch,
                 )
+                for md in deep_missing:
+                    missing_diags_map[int(md["q_num"])] = md
         except Exception as exc:
             ai_note = f"Gemini stopped early: {exc}"
             _emit_status(status_file, f"⚠️ {ai_note}")
@@ -215,6 +222,8 @@ def process_single_pdf(
     # Free temporary rendered pages immediately
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    missing_diagrams = [missing_diags_map[k] for k in sorted(missing_diags_map)]
+
     return {
         "ok": True,
         "pdf_name": pdf_path.name,
@@ -228,12 +237,172 @@ def process_single_pdf(
         "after_issues_by_type": after_report["issues_by_type"],
         "flaw_changes": flaw_changes,
         "deep_changes": deep_changes,
+        "missing_diagrams": missing_diagrams,
         "ai_note": ai_note,
         "html_path": str(html_path),
         "json_path": str(json_path),
         "zip_path": str(zip_path),
+        "ocr_dir": str(ocr_dir),
+        "out_dir": str(out_dir),
+        "pdf_path": str(pdf_path),
         "quota_text": quota.format_pdf_usage_text(),
         "quota_snapshot": quota.snapshot(),
+    }
+
+
+def recrop_missing_diagrams(
+    pdf_path: Path,
+    ocr_dir: Path,
+    out_dir: Path,
+    slug: str,
+    target_items: list[dict[str, Any]],
+    status_file: Path | None = None,
+) -> dict[str, Any]:
+    """Re-parse ONLY the PDF page(s) containing missing diagrams via MinerU and attach images."""
+    load_dotenv(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+
+    pdf_path = pdf_path.resolve()
+    ocr_dir = ocr_dir.resolve()
+    out_dir = out_dir.resolve()
+    recrop_root = out_dir.parent / "_recrop_tmp"
+    if recrop_root.exists():
+        shutil.rmtree(recrop_root, ignore_errors=True)
+    recrop_root.mkdir(parents=True, exist_ok=True)
+
+    # Determine unique 1-based PDF pages to re-parse
+    pages_to_parse = sorted({int(it["page"]) for it in target_items if int(it.get("page") or 0) > 0})
+    if not pages_to_parse:
+        raise ValueError("No valid PDF page numbers found for /recrop.")
+
+    doc = fitz.open(pdf_path)
+    total_pages = len(doc)
+    valid_pages = [p for p in pages_to_parse if 1 <= p <= total_pages]
+    if not valid_pages:
+        doc.close()
+        raise ValueError(f"Requested page(s) {pages_to_parse} outside PDF length {total_pages}.")
+
+    attached_summary: list[str] = []
+    patch_qs: dict[str, Any] = {}
+    out_images_dir = out_dir / "images"
+    out_images_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        for p_num in valid_pages:
+            slice_pdf = recrop_root / f"page_{p_num:02d}.pdf"
+            single_doc = fitz.open()
+            single_doc.insert_pdf(doc, from_page=p_num - 1, to_page=p_num - 1)
+            single_doc.save(str(slice_pdf), deflate=True, garbage=4)
+            single_doc.close()
+
+            _emit_status(status_file, f"🖼️ /recrop: Sending ONLY page {p_num} to MinerU VLM...")
+            parse_cmd = [
+                sys.executable,
+                str(ROOT_DIR / "parse_mineru.py"),
+                str(slice_pdf),
+                "--model-version",
+                "vlm",
+                "--ocr",
+                "true",
+                "--output-dir",
+                str(recrop_root / "ocr"),
+                "--optimize-dpi",
+                "0",
+                "--per-file",
+                "--prefer-chunks",
+                "--chunk-max-pages",
+                "1",
+            ]
+            proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+            if proc.returncode != 0:
+                attached_summary.append(f"p.{p_num}: MinerU failed (exit {proc.returncode})")
+                continue
+
+            p_ocr_dir = recrop_root / "ocr" / slice_pdf.stem
+            cl_files = sorted(p_ocr_dir.glob("*_content_list.json"))
+            if not cl_files:
+                attached_summary.append(f"p.{p_num}: no content_list.json returned")
+                continue
+
+            blocks = json.loads(cl_files[0].read_text(encoding="utf-8"))
+            anchors = _build_pdf_anchor_index(blocks, DEFAULT_RULES)
+
+            # Map every image block on this single page to its nearest active question number
+            q_images: dict[int, list[str]] = {}
+            cur_q: int | None = None
+            from convert_to_quizzy import Q_START_RE
+
+            for b in blocks:
+                if b.get("type") == "text":
+                    for ln in str(b.get("text") or "").splitlines():
+                        m = Q_START_RE.match(ln.strip())
+                        if m:
+                            cur_q = int(m.group(1))
+                elif b.get("type") == "image" and b.get("img_path") and cur_q is not None:
+                    src = p_ocr_dir / str(b["img_path"])
+                    if src.is_file():
+                        dest_name = f"recrop_p{p_num:02d}_{src.name}"
+                        shutil.copy2(src, out_images_dir / dest_name)
+                        q_images.setdefault(cur_q, []).append(f"images/{dest_name}")
+
+            wanted_qs = {int(it["q_num"]) for it in target_items if int(it.get("page") or 0) == p_num}
+            matched_any = False
+            for qn, imgs in q_images.items():
+                if not wanted_qs or qn in wanted_qs:
+                    patch_qs[str(qn)] = {"stem_images": imgs}
+                    attached_summary.append(f"Q.{qn} (p.{p_num}): attached {len(imgs)} cropped image(s)")
+                    matched_any = True
+
+            if not matched_any:
+                # Fallback: if only 1 question requested on this page and MinerU extracted >=1 image, attach all page images
+                all_page_imgs: list[str] = []
+                for b in blocks:
+                    if b.get("type") == "image" and b.get("img_path"):
+                        src = p_ocr_dir / str(b["img_path"])
+                        if src.is_file():
+                            dest_name = f"recrop_p{p_num:02d}_{src.name}"
+                            shutil.copy2(src, out_images_dir / dest_name)
+                            all_page_imgs.append(f"images/{dest_name}")
+                if len(wanted_qs) == 1 and all_page_imgs:
+                    qn_only = next(iter(wanted_qs))
+                    patch_qs[str(qn_only)] = {"stem_images": all_page_imgs}
+                    attached_summary.append(f"Q.{qn_only} (p.{p_num}): attached {len(all_page_imgs)} page image(s)")
+                else:
+                    attached_summary.append(f"p.{p_num}: no matching diagram image cropped by MinerU")
+    finally:
+        doc.close()
+        shutil.rmtree(recrop_root, ignore_errors=True)
+
+    if patch_qs:
+        repairs_path = out_dir / f"{slug}.repairs.json"
+        _merge_repairs_into_file(repairs_path, {"patch_questions": patch_qs})
+
+    rules = dict(DEFAULT_RULES)
+    rules_path = ROOT_DIR / "rules.json"
+    if rules_path.is_file():
+        rules = deep_merge_rules(rules, json.loads(rules_path.read_text(encoding="utf-8")))
+
+    _emit_status(status_file, "📦 Rebuilding updated HTML and ZIP...")
+    json_path, quizzy_json, final_warnings = convert_mineru_dir(
+        input_dir=ocr_dir,
+        output_dir=out_dir,
+        rules=rules,
+        pdf_path=pdf_path,
+        repairs={},
+        load_local_repairs=True,
+    )
+    html_path = out_dir / f"{json_path.stem}.html"
+    write_question_cafe_html(quizzy_json, html_path, asset_base_dir=out_dir, embed_images=True)
+    zip_path = _build_zip_bundle(out_dir, json_path.stem)
+
+    return {
+        "ok": True,
+        "chapter": quizzy_json.get("name"),
+        "slug": json_path.stem,
+        "pages_reparsed": valid_pages,
+        "attached_summary": attached_summary,
+        "html_path": str(html_path),
+        "zip_path": str(zip_path),
     }
 
 
@@ -246,18 +415,30 @@ def main() -> int:
     parser.add_argument("--status-file", default=None, help="Optional live status text file.")
     parser.add_argument("--mode", default="deep", choices=["fast", "deep"], help="Verification mode.")
     parser.add_argument("--pages-per-batch", type=int, default=4, help="PDF pages per deep Gemini batch.")
+    parser.add_argument("--recrop-meta", default=None, help="JSON file describing /recrop job targets.")
     args = parser.parse_args()
 
     status_p = Path(args.status_file) if args.status_file else None
     try:
-        res = process_single_pdf(
-            pdf_path=Path(args.pdf_path),
-            work_dir=Path(args.work_dir),
-            mode=args.mode,
-            quota_state_path=Path(args.quota_state),
-            status_file=status_p,
-            pages_per_batch=args.pages_per_batch,
-        )
+        if args.recrop_meta:
+            meta = json.loads(Path(args.recrop_meta).read_text(encoding="utf-8"))
+            res = recrop_missing_diagrams(
+                pdf_path=Path(meta["pdf_path"]),
+                ocr_dir=Path(meta["ocr_dir"]),
+                out_dir=Path(meta["out_dir"]),
+                slug=str(meta["slug"]),
+                target_items=list(meta.get("targets") or []),
+                status_file=status_p,
+            )
+        else:
+            res = process_single_pdf(
+                pdf_path=Path(args.pdf_path),
+                work_dir=Path(args.work_dir),
+                mode=args.mode,
+                quota_state_path=Path(args.quota_state),
+                status_file=status_p,
+                pages_per_batch=args.pages_per_batch,
+            )
     except Exception as exc:
         res = {"ok": False, "error": str(exc), "pdf_name": Path(args.pdf_path).name}
         Path(args.result_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")

@@ -112,6 +112,30 @@ def _is_rate_limit_or_transient(err_text: str) -> bool:
     )
 
 
+def _sanitize_missing_diagrams(raw_items: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    if not isinstance(raw_items, list):
+        return out
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        try:
+            qn = int(it["q_num"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if qn in seen:
+            continue
+        try:
+            page = int(it.get("page") or 0)
+        except (TypeError, ValueError):
+            page = 0
+        desc = str(it.get("description") or "diagram").strip()[:120]
+        seen.add(qn)
+        out.append({"q_num": qn, "page": page, "description": desc})
+    return out
+
+
 class GeminiVerifier:
     """Orchestrates paced, quota-aware Gemini Vision verification passes."""
 
@@ -297,7 +321,7 @@ class GeminiVerifier:
         audit_dir: Path,
         repairs_path: Path,
         tmp_dir: Path,
-    ) -> int:
+    ) -> tuple[int, list[dict[str, Any]]]:
         """Step 2: Fix _audit/ flaws + verify topics + verify last 2 Qs & ANSWER KEY boundary."""
         tmp_dir.mkdir(parents=True, exist_ok=True)
         doc = fitz.open(pdf_path)
@@ -323,6 +347,8 @@ class GeminiVerifier:
                 "question": q["question"],
                 "options": q["options"],
                 "correct": q["correct"],
+                "has_stem_image": bool(q.get("image_url") or q.get("images")),
+                "has_option_images": bool(q.get("optionImages")),
             }
             for q in all_qs[-2:]
         ]
@@ -338,10 +364,12 @@ class GeminiVerifier:
             "2. Check the last question(s): ensure the final question is clean and complete, and if any extra `Exam Archive` question leaked above `ANSWER KEY`, add its q_num to `delete_questions`.\n"
             "3. Ensure multi-line statements ((i)-(iv), I-V, A-D) use `<br>` so every statement is on its own line.\n"
             "4. Where the book prints a table or columnar options, format it as a clean HTML `<table><thead><tr>...</tr></thead><tbody><tr>...</tr></tbody></table>` inside `question` and set `options` to `[\"A\",\"B\",\"C\",\"D\"]`.\n"
-            "5. Return STRICT JSON ONLY:\n"
+            "5. If ANY visible question has an important figure/diagram/graph in the image AND its JSON has `has_stem_image: false` (or missing option images), report it in `missing_diagrams` with its exact 1-based PDF `page`, `q_num`, and short `description`.\n"
+            "6. Return STRICT JSON ONLY:\n"
             '   {"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
             '"insert_questions": [{"q_num": 7, "topic": "...", "exam_name": null, "question": "...", "options": ["...","...","...","..."]}], '
-            '"delete_questions": [], "answer_key_patches": {"<q_num>": 0}}\n'
+            '"delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '
+            '"missing_diagrams": [{"q_num": 68, "page": 6, "description": "nephron diagram"}]}\n'
             "Omit questions that need no change."
         )
 
@@ -357,7 +385,8 @@ class GeminiVerifier:
         )
         if count > 0:
             _merge_repairs_into_file(repairs_path, clean)
-        return count
+        missing_diags = _sanitize_missing_diagrams(raw.get("missing_diagrams"))
+        return count, missing_diags
 
     def run_deep_page_verification(
         self,
@@ -367,7 +396,7 @@ class GeminiVerifier:
         repairs_path: Path,
         tmp_dir: Path,
         pages_per_batch: int = 4,
-    ) -> int:
+    ) -> tuple[int, list[dict[str, Any]]]:
         """Step 3: Word-for-word verification of EVERY question across PDF pages in 4-page batches."""
         pages_dir = tmp_dir / "full_pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
@@ -400,8 +429,8 @@ class GeminiVerifier:
                 known_topics.append(q["topic"])
         default_topic = known_topics[-1] if known_topics else (quizzy_json.get("name") or "General")
 
-        ak_page = rendered[-1] if rendered else None
         total_changes = 0
+        all_missing_diags: dict[int, dict[str, Any]] = {}
         batch_sz = max(2, int(pages_per_batch))
         total_batches = (len(rendered) + batch_sz - 1) // batch_sz
 
@@ -417,6 +446,8 @@ class GeminiVerifier:
                     "question": q["question"],
                     "options": q["options"],
                     "correct": q["correct"],
+                    "has_stem_image": bool(q.get("image_url") or q.get("images")),
+                    "has_option_images": bool(q.get("optionImages")),
                 }
                 for q in all_qs
                 if (start_p <= q_to_page.get(int(q["originalNumber"]), start_p) < end_p)
@@ -432,17 +463,19 @@ class GeminiVerifier:
                 f"Known topics (preserve exact numbering & names; no extra or missing topics): {json.dumps(known_topics, ensure_ascii=False)}\n\n"
                 "Compare EVERY question below WORD-FOR-WORD against the attached PDF page PNG(s):\n"
                 f"{json.dumps(batch_qs, ensure_ascii=False)}\n\n"
-                "Check all 7 rules:\n"
+                "Check all 8 rules:\n"
                 "1. OCR typos, missing words/variables/symbols, broken LaTeX `$...$`, or missing blanks `______`.\n"
                 "2. Clean statement formatting: every `(i)`, `(ii)`, `I.`, `II.`, `A.`, `B.`, Assertion/Reason line separated cleanly with `<br>`.\n"
                 "3. HTML `<table>` formatting wherever the book has a table OR columnar options (move the `(a)-(d)` / `(1)-(4)` table into `question` with `<thead>`/`<tbody>` and set `options` to `[\"A\",\"B\",\"C\",\"D\"]`).\n"
                 "4. Every option matches the PDF in the exact printed order without leaked headers (`Biology |`, `mtG`, `Team Kohinoor`, `(Page ...)`) or reverse-page bleed.\n"
                 "5. " + ("Verify `correct` (0..3) for EVERY question in the chapter against the printed `ANSWER KEY` on the last page!" if include_ak else "Do not alter `correct` unless clearly wrong from the visible page.") + "\n"
                 "6. No extra text in questions or options; everything matches the PDF.\n"
-                "7. Number of topics matches the PDF (no extra or missing topic).\n\n"
+                "7. Number of topics matches the PDF (no extra or missing topic).\n"
+                "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n\n"
                 "Return STRICT JSON ONLY containing ONLY questions that need fixes:\n"
                 '{"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
-                '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}}'
+                '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '
+                '"missing_diagrams": [{"q_num": 68, "page": 6, "description": "nephron diagram"}]}'
             )
             self._emit(f"🔎 Step 3/3: Deep checking pages {start_p + 1}–{end_p} (batch {b_idx}/{total_batches}, {len(batch_qs)} Qs)...")
             raw = self.generate_json(prompt, batch_imgs, label=f"deep_p{start_p + 1}-{end_p}")
@@ -460,5 +493,7 @@ class GeminiVerifier:
             if cnt > 0:
                 _merge_repairs_into_file(repairs_path, clean)
                 total_changes += cnt
+            for md in _sanitize_missing_diagrams(raw.get("missing_diagrams")):
+                all_missing_diags[int(md["q_num"])] = md
 
-        return total_changes
+        return total_changes, [all_missing_diags[k] for k in sorted(all_missing_diags)]

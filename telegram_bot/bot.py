@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from aiohttp import web
-from telegram import Update
+from telegram import BotCommand, Update
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -123,8 +123,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Commands:\n"
         "• `/mode deep` — Full 3-step (MinerU + Flaws + Page-by-Page Check)\n"
         "• `/mode fast` — MinerU + Flaws & Tail Boundary only\n"
+        "• `/recrop` — Re-send missing-diagram page(s) to MinerU & update HTML/ZIP\n"
         "• `/quota` — Show today's per-model Gemini usage\n"
-        "• `/queue` — Show active & waiting PDFs"
+        "• `/queue` — Show active & waiting PDFs\n"
+        "• `/help` — Show all commands"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
 
@@ -165,6 +167,125 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     else:
         lines.append("• Waiting: None")
     await update.message.reply_text("\n".join(lines))
+
+
+async def cmd_recrop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    chat_id = update.effective_chat.id
+    last_dir = JOBS_DIR / f"last_job_{chat_id}"
+    meta_path = last_dir / "last_job_meta.json"
+    if not meta_path.is_file():
+        await update.message.reply_text(
+            "No recent job found on disk (Render may have restarted). Please send the PDF again."
+        )
+        return
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    flagged: list[dict[str, Any]] = list(meta.get("missing_diagrams") or [])
+    targets: list[dict[str, Any]] = []
+    if context.args:
+        for arg in context.args:
+            tok = arg.strip().lower()
+            if tok.startswith("p") and tok[1:].isdigit():
+                targets.append({"q_num": 0, "page": int(tok[1:]), "description": "manual page recrop"})
+            elif tok.isdigit():
+                qn = int(tok)
+                matched = next((m for m in flagged if int(m["q_num"]) == qn), None)
+                if matched:
+                    targets.append(matched)
+                else:
+                    await update.message.reply_text(f"Q.{qn} wasn't in the flagged list; pass `/recrop p<page>` instead.")
+                    return
+    else:
+        targets = flagged
+
+    if not targets:
+        await update.message.reply_text(
+            "No missing diagrams were flagged for the last PDF. You can still run `/recrop p<page>` (e.g. `/recrop p6`).",
+            parse_mode="Markdown",
+        )
+        return
+
+    pages_list = sorted({int(t["page"]) for t in targets if int(t.get("page") or 0) > 0})
+    status_msg = await update.message.reply_text(
+        f"🖼️ Re-sending ONLY page(s) {pages_list} of `{meta.get('chapter')}` to MinerU..."
+    )
+    recrop_meta_path = last_dir / "recrop_request.json"
+    recrop_res_path = last_dir / "recrop_result.json"
+    status_file = last_dir / "recrop_status.txt"
+    recrop_meta_path.write_text(
+        json.dumps(
+            {
+                "pdf_path": meta["pdf_path"],
+                "ocr_dir": meta["ocr_dir"],
+                "out_dir": meta["out_dir"],
+                "slug": meta["slug"],
+                "targets": targets,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    env = dict(os.environ)
+    env["SKIP_RAPIDOCR"] = "1"
+    cmd = [
+        sys.executable,
+        str(BOT_DIR / "worker.py"),
+        meta["pdf_path"],
+        "--work-dir",
+        str(last_dir),
+        "--result-json",
+        str(recrop_res_path),
+        "--quota-state",
+        str(QUOTA_STATE_PATH),
+        "--status-file",
+        str(status_file),
+        "--recrop-meta",
+        str(recrop_meta_path),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env)
+        last_status = ""
+        while proc.returncode is None:
+            if status_file.is_file():
+                cur = status_file.read_text(encoding="utf-8", errors="ignore").strip()
+                if cur and cur != last_status:
+                    last_status = cur
+                    await _safe_edit(context.application, chat_id, status_msg.message_id, cur)
+            await asyncio.sleep(3)
+
+        if not recrop_res_path.is_file():
+            raise RuntimeError(f"Recrop worker exited with code {proc.returncode}")
+        res = json.loads(recrop_res_path.read_text(encoding="utf-8"))
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "Recrop failed")
+
+        zip_path = Path(res["zip_path"])
+        html_path = Path(res["html_path"])
+        with zip_path.open("rb") as fz:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=fz,
+                filename=zip_path.name,
+                caption=f"📦 {res['chapter']} — Updated ZIP after /recrop",
+            )
+        with html_path.open("rb") as fh:
+            await context.bot.send_document(
+                chat_id=chat_id,
+                document=fh,
+                filename=html_path.name,
+                caption=f"🌐 {res['chapter']} — Updated Standalone HTML after /recrop",
+            )
+        details = "\n".join(f"  - {ln}" for ln in (res.get("attached_summary") or ["Done"]))
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"✅ /recrop finished for pages {res['pages_reparsed']}:\n{details}",
+        )
+        await _safe_edit(context.application, chat_id, status_msg.message_id, "✅ /recrop completed.")
+    except Exception as exc:
+        await _safe_edit(context.application, chat_id, status_msg.message_id, f"❌ /recrop failed: {exc}")
 
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -278,14 +399,35 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             f"• AI patches: flaw/tail={res['flaw_changes']}, deep={res['deep_changes']}",
             res["quota_text"],
         ]
+        missing_diags = res.get("missing_diagrams") or []
+        if missing_diags:
+            summary_lines.append(f"⚠️ Missing diagrams flagged ({len(missing_diags)}):")
+            for md in missing_diags:
+                pg_txt = f"p.{md['page']}" if md.get("page") else "page ?"
+                summary_lines.append(f"  - Q.{md['q_num']} ({pg_txt}): {md.get('description', 'diagram')}")
+            summary_lines.append("💡 Send /recrop to re-send ONLY those page(s) to MinerU and update HTML/ZIP.")
         if res.get("ai_note"):
             summary_lines.append(f"⚠️ {res['ai_note']}")
         await app.bot.send_message(chat_id=job.chat_id, text="\n".join(summary_lines))
         await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ Completed: {job.file_name}")
+
+        # Keep ONLY this latest job folder for `/recrop`, replacing any older one
+        last_dir = JOBS_DIR / f"last_job_{job.chat_id}"
+        if last_dir.exists():
+            shutil.rmtree(last_dir, ignore_errors=True)
+        work_dir.rename(last_dir)
+        meta = {
+            "chapter": res["chapter"],
+            "slug": res["slug"],
+            "pdf_path": str(last_dir / job.file_name),
+            "ocr_dir": str(last_dir / "ocr" / Path(job.file_name).stem),
+            "out_dir": str(last_dir / "quizzy"),
+            "missing_diagrams": missing_diags,
+        }
+        (last_dir / "last_job_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     except Exception as exc:
         await _safe_edit(app, job.chat_id, job.status_message_id, f"❌ Failed {job.file_name}: {exc}")
         await app.bot.send_message(chat_id=job.chat_id, text=f"❌ Error on `{job.file_name}`:\n{exc}")
-    finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
@@ -314,9 +456,20 @@ async def build_and_run() -> None:
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("queue", cmd_queue))
+    app.add_handler(CommandHandler("recrop", cmd_recrop))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
 
     await app.initialize()
+    await app.bot.set_my_commands(
+        [
+            BotCommand("start", "Intro, current mode & model chain"),
+            BotCommand("mode", "Switch mode: /mode deep or /mode fast"),
+            BotCommand("recrop", "Re-send missing-diagram page(s) to MinerU"),
+            BotCommand("quota", "Show today's per-model Gemini RPM/TPM/RPD"),
+            BotCommand("queue", "Show active & waiting PDFs"),
+            BotCommand("help", "Show all commands & usage"),
+        ]
+    )
     await app.start()
     worker_task = asyncio.create_task(queue_worker(app))
 
