@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: mineru-quizzy-bot
+    env: python
+    plan: free
+    buildCommand: pip install -r telegram_bot/requirements.txt
+    startCommand: python telegram_bot/bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: MINERU_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ALLOWED_USER_IDS
+        sync: false
+      - key: GEMINI_MODELS
+        value: gemini-4-hydrogen,gemini-helium,gemini-3.8-flash
+      - key: DEFAULT_MODE
+        value: deep
+      - key: SKIP_RAPIDOCR
+        value: "1"

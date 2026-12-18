@@ -1,0 +1,271 @@
+"""Isolated per-PDF worker subprocess for low-RAM (Render Free 512 MB) execution.
+
+Runs the full workflow for a single PDF:
+  1. MinerU VLM parse (`--ocr true --optimize-dpi 0 --per-file --prefer-chunks`)
+  2. Deterministic QUIZZY conversion + `_audit/` crop bundle
+  3. Gemini Flaws + Tail Boundary pass (top models: Hydrogen -> Helium -> 3.8 Flash)
+  4. (In `deep` mode) Gemini page-by-page verification (4-page batches)
+  5. Re-convert with merged `<slug>.repairs.json` + standalone base64 HTML + ZIP bundle
+
+Outputs a JSON summary file at `--result-json` containing paths to the final `.zip`
+and `.html` files plus exact question counts, topics, issues before/after, and quota usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from ai_repair import audit_and_repair_output, audit_quizzy_json, load_dotenv
+from convert_to_quizzy import DEFAULT_RULES, convert_mineru_dir, deep_merge_rules
+from render_quizzy_html import write_question_cafe_html
+from telegram_bot.gemini_verifier import GeminiVerifier
+from telegram_bot.quota_tracker import QuotaTracker
+
+
+def _emit_status(status_file: Path | None, msg: str) -> None:
+    print(msg, flush=True)
+    if status_file is not None:
+        try:
+            status_file.write_text(msg, encoding="utf-8")
+        except OSError:
+            pass
+
+
+def _build_zip_bundle(out_dir: Path, slug: str) -> Path:
+    zip_path = out_dir.parent / f"{slug}.zip"
+    if zip_path.is_file():
+        zip_path.unlink()
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in (f"{slug}.json", f"{slug}.html", f"{slug}.repairs.json"):
+            fp = out_dir / fname
+            if fp.is_file():
+                zf.write(fp, arcname=fname)
+        imgs_dir = out_dir / "images"
+        if imgs_dir.is_dir():
+            for img in sorted(imgs_dir.iterdir()):
+                if img.is_file():
+                    zf.write(img, arcname=f"images/{img.name}")
+    return zip_path
+
+
+def process_single_pdf(
+    pdf_path: Path,
+    work_dir: Path,
+    mode: str,
+    quota_state_path: Path,
+    status_file: Path | None = None,
+    pages_per_batch: int = 4,
+) -> dict[str, Any]:
+    load_dotenv(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+
+    pdf_path = pdf_path.resolve()
+    ocr_root = work_dir / "ocr"
+    out_dir = work_dir / "quizzy"
+    tmp_dir = work_dir / "tmp_pages"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Step 1: MinerU OCR
+    _emit_status(status_file, f"⏳ Step 1/3: Parsing `{pdf_path.name}` with MinerU VLM...")
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"MinerU parsing failed (exit {proc.returncode}) for {pdf_path.name}")
+
+    ocr_dir = ocr_root / pdf_path.stem
+    if not list(ocr_dir.glob("*_content_list.json")):
+        raise FileNotFoundError(f"Missing *_content_list.json in {ocr_dir}")
+
+    # Step 2: Deterministic convert + audit bundle
+    _emit_status(status_file, f"⚙️ Converting `{pdf_path.name}` and building audit bundle...")
+    rules = dict(DEFAULT_RULES)
+    rules_path = ROOT_DIR / "rules.json"
+    if rules_path.is_file():
+        rules = deep_merge_rules(rules, json.loads(rules_path.read_text(encoding="utf-8")))
+
+    json_path, quizzy_json, warnings = convert_mineru_dir(
+        input_dir=ocr_dir,
+        output_dir=out_dir,
+        rules=rules,
+        pdf_path=pdf_path,
+        repairs={},
+        load_local_repairs=True,
+    )
+    slug = json_path.stem
+    repairs_path = out_dir / f"{slug}.repairs.json"
+
+    audit_res = audit_and_repair_output(
+        output_dir=out_dir,
+        input_dir=ocr_dir,
+        rules=rules,
+        pdf_path=pdf_path,
+        converter_warnings=warnings,
+        apply_ai=False,
+        include_tail_always=True,
+        generate_html=False,
+    )
+    before_report = audit_res["before"]
+
+    # Quota tracker
+    model_prefs = [
+        m.strip()
+        for m in (os.environ.get("GEMINI_MODELS") or "gemini-4-hydrogen,gemini-helium,gemini-3.8-flash").split(",")
+        if m.strip()
+    ]
+    quota = QuotaTracker(
+        models=model_prefs,
+        rpd_limit=int(os.environ.get("GEMINI_RPD_LIMIT", "20")),
+        rpm_limit=int(os.environ.get("GEMINI_RPM_LIMIT", "5")),
+        tpm_limit=int(os.environ.get("GEMINI_TPM_LIMIT", "250000")),
+        state_path=quota_state_path,
+    )
+    quota.start_pdf_session()
+
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+    flaw_changes = 0
+    deep_changes = 0
+    ai_note = ""
+
+    if gemini_key:
+        verifier = GeminiVerifier(
+            api_key=gemini_key,
+            quota_tracker=quota,
+            model_preferences=model_prefs,
+            pace_seconds=float(os.environ.get("GEMINI_PACE_SECONDS", "14")),
+            on_status=lambda m: _emit_status(status_file, m),
+        )
+        try:
+            flaw_changes = verifier.run_flaw_and_tail_pass(
+                pdf_path=pdf_path,
+                quizzy_json=quizzy_json,
+                audit_report=before_report,
+                audit_dir=out_dir / "_audit",
+                repairs_path=repairs_path,
+                tmp_dir=tmp_dir,
+            )
+            if flaw_changes > 0:
+                json_path, quizzy_json, warnings = convert_mineru_dir(
+                    input_dir=ocr_dir,
+                    output_dir=out_dir,
+                    rules=rules,
+                    pdf_path=pdf_path,
+                    repairs={},
+                    load_local_repairs=True,
+                )
+
+            if mode == "deep":
+                deep_changes = verifier.run_deep_page_verification(
+                    pdf_path=pdf_path,
+                    ocr_dir=ocr_dir,
+                    quizzy_json=quizzy_json,
+                    repairs_path=repairs_path,
+                    tmp_dir=tmp_dir,
+                    pages_per_batch=pages_per_batch,
+                )
+        except Exception as exc:
+            ai_note = f"Gemini stopped early: {exc}"
+            _emit_status(status_file, f"⚠️ {ai_note}")
+    else:
+        ai_note = "GEMINI_API_KEY not set; returned MinerU + deterministic output."
+
+    # Final convert + HTML + ZIP
+    _emit_status(status_file, "📦 Building final QUIZZY JSON, standalone HTML, and ZIP...")
+    json_path, quizzy_json, final_warnings = convert_mineru_dir(
+        input_dir=ocr_dir,
+        output_dir=out_dir,
+        rules=rules,
+        pdf_path=pdf_path,
+        repairs={},
+        load_local_repairs=True,
+    )
+    html_path = out_dir / f"{slug}.html"
+    write_question_cafe_html(quizzy_json, html_path, asset_base_dir=out_dir, embed_images=True)
+    after_report = audit_quizzy_json(quizzy_json, converter_warnings=final_warnings, include_tail_always=False)
+    zip_path = _build_zip_bundle(out_dir, slug)
+
+    # Free temporary rendered pages immediately
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return {
+        "ok": True,
+        "pdf_name": pdf_path.name,
+        "chapter": quizzy_json.get("name"),
+        "slug": slug,
+        "mode": mode,
+        "total_questions": after_report["total_questions"],
+        "topics": after_report["known_topics"],
+        "before_issues": before_report["issue_count"],
+        "after_issues": after_report["issue_count"],
+        "after_issues_by_type": after_report["issues_by_type"],
+        "flaw_changes": flaw_changes,
+        "deep_changes": deep_changes,
+        "ai_note": ai_note,
+        "html_path": str(html_path),
+        "json_path": str(json_path),
+        "zip_path": str(zip_path),
+        "quota_text": quota.format_pdf_usage_text(),
+        "quota_snapshot": quota.snapshot(),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Isolated per-PDF worker for Telegram bot.")
+    parser.add_argument("pdf_path", help="Input PDF path.")
+    parser.add_argument("--work-dir", required=True, help="Per-job working directory.")
+    parser.add_argument("--result-json", required=True, help="Where to write result summary JSON.")
+    parser.add_argument("--quota-state", required=True, help="Quota state JSON path.")
+    parser.add_argument("--status-file", default=None, help="Optional live status text file.")
+    parser.add_argument("--mode", default="deep", choices=["fast", "deep"], help="Verification mode.")
+    parser.add_argument("--pages-per-batch", type=int, default=4, help="PDF pages per deep Gemini batch.")
+    args = parser.parse_args()
+
+    status_p = Path(args.status_file) if args.status_file else None
+    try:
+        res = process_single_pdf(
+            pdf_path=Path(args.pdf_path),
+            work_dir=Path(args.work_dir),
+            mode=args.mode,
+            quota_state_path=Path(args.quota_state),
+            status_file=status_p,
+            pages_per_batch=args.pages_per_batch,
+        )
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc), "pdf_name": Path(args.pdf_path).name}
+        Path(args.result_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        return 1
+
+    Path(args.result_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

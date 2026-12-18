@@ -1,0 +1,18 @@
+.env
+*.env
+!.env.example
+output/
+output_ocr/
+output_quizzy/
+all_html/
+mtg bio/
+__pycache__/
+*.py[cod]
+*.zip
+*.pdf
+.venv/
+venv/
+telegram_bot/tmp_jobs/
+telegram_bot/quota_state.json
+_tmp_*/
+_test_*/

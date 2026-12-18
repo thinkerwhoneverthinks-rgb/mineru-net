@@ -1,0 +1,495 @@
+{
+  "Biological Classification": {
+    "insert_questions": [
+      {
+        "q_num": 8,
+        "topic": "2.1 Kingdom Monera",
+        "question": "Which group of bacteria is associated with biogas production?",
+        "options": [
+          "Thermoacidophiles",
+          "Methanogens",
+          "Halophiles",
+          "Mycoplasma"
+        ]
+      }
+    ],
+    "patch_questions": {
+      "9": {
+        "options": [
+          "Statements (i) and (ii) are correct.",
+          "Statements (i), (ii) and (iv) are correct.",
+          "Statements (ii), (iii) and (iv) are correct.",
+          "All statements are correct."
+        ]
+      },
+      "87": {
+        "options": [
+          "Potato leaf roll",
+          "Tobacco mosaic disease",
+          "Leaf curl of tomato",
+          "Rust of wheat"
+        ]
+      },
+      "100": {
+        "options": [
+          "(i) and (ii) only",
+          "(i) and (iv) only",
+          "(ii) only",
+          "(iv) only"
+        ]
+      }
+    }
+  },
+  "Plant Kingdom": {
+    "insert_questions": [
+      {
+        "q_num": 13,
+        "topic": "3.0 Introduction",
+        "question": "Select the incorrect statement.",
+        "options": [
+          "Linnaeus gave phylogenetic system of classification.",
+          "In numerical taxonomy, number and codes are assigned to all the characters taken into account.",
+          "Artificial system gave equal weightage to vegetative and sexual characteristics.",
+          "None of these"
+        ]
+      },
+      {
+        "q_num": 122,
+        "topic": "3.5 Angiosperms",
+        "question": "Read the given statements and select the incorrect ones.\n(i) Sporophyte in mosses is more elaborate than that in liverworts.\n(ii) Salvinia is homosporous.\n(iii) Wolffia is the smallest flowering plant.\n(iv) In Cycas, male cones and megasporophylls are borne on the same trees.",
+        "options": [
+          "(i) and (ii)",
+          "(i) and (iii)",
+          "(ii) and (iv)",
+          "(iii) and (iv)"
+        ]
+      }
+    ],
+    "patch_questions": {
+      "49": {
+        "options": [
+          "Volvox",
+          "Polysiphonia",
+          "Chlamydomonas",
+          "Fucus."
+        ]
+      },
+      "119": {
+        "options": [
+          "Absence of archegonia",
+          "Multicellular female gametophyte",
+          "Unbranched stem",
+          "Heterospory"
+        ]
+      },
+      "123": {
+        "options": [
+          "Smallest angiosperm — Rafflesia",
+          "Tallest angiosperm — Eucalyptus regnans",
+          "Coralloid root — Cycas",
+          "Tallest gymnosperm — Sequoia"
+        ]
+      }
+    }
+  },
+  "Animal Kingdom": {
+    "insert_questions": [
+      {
+        "q_num": 92,
+        "topic": "4.2 Classification of Animals",
+        "question": "Which of the following shed their scales as skin cast?",
+        "options": [
+          "Snakes",
+          "Crocodiles",
+          "Salamander",
+          "All of these"
+        ]
+      }
+    ],
+    "patch_questions": {
+      "16": {
+        "question": "Study carefully the given flow chart and fill in the blanks (A) to (E).",
+        "options": [
+          "A: Cellular level, B: Bilateral symmetry, C: Radial symmetry, D: Pseudo-coelomates, E: Coelomates",
+          "A: Cellular level, B: Radial symmetry, C: Bilateral symmetry, D: Coelomates, E: Pseudo-coelomates",
+          "A: Cellular level, B: Bilateral symmetry, C: Radial symmetry, D: Coelomates, E: Pseudo-coelomates",
+          "A: Cellular level, B: Radial symmetry, C: Bilateral symmetry, D: Pseudo-coelomates, E: Coelomates"
+        ]
+      },
+      "43": {
+        "options": [
+          "Proboscis gland",
+          "Malpighian tubules",
+          "Parapodia",
+          "Flame cells"
+        ]
+      },
+      "91": {
+        "question": "Identify the given animal.",
+        "options": [
+          "Naja",
+          "Ornithorhynchus",
+          "Struthio",
+          "Chameleon"
+        ]
+      },
+      "116": {
+        "options": [
+          "Platypus",
+          "Whale",
+          "Flying fox (Bat)",
+          "Elephant"
+        ]
+      }
+    }
+  },
+  "Cell - The Unit of Life": {
+    "insert_questions": [
+      {
+        "q_num": 79,
+        "topic": "8.5 Eukaryotic Cells",
+        "question": "Which one is a mismatched pair?",
+        "options": [
+          "Largest isolated single cell — Egg of an ostrich",
+          "Golgi apparatus — Discovered by Palade",
+          "Mitochondria — Aerobic respiration",
+          "Lysosomes — Suicidal bag"
+        ]
+      },
+      {
+        "q_num": 86,
+        "topic": "8.5 Eukaryotic Cells",
+        "question": "Read the given statements.\n(i) Flat membranous sacs in stroma of chloroplasts\n(ii) Infoldings in mitochondria\n(iii) Disc shaped sacs in Golgi apparatus\nSelect the correct option as per the given codes.",
+        "options": [
+          "Cristae: (iii), Cisternae: (i), Thylakoids: (ii)",
+          "Cristae: (i), Cisternae: (ii), Thylakoids: (iii)",
+          "Cristae: (ii), Cisternae: (iii), Thylakoids: (i)",
+          "Cristae: (iii), Cisternae: (ii), Thylakoids: (i)"
+        ]
+      }
+    ],
+    "patch_questions": {
+      "78": {
+        "options": [
+          "(i) and (ii)",
+          "(iii) and (iv)",
+          "(i), (ii) and (iii)",
+          "(i), (ii), (iii) and (iv)"
+        ]
+      }
+    }
+  },
+  "Cell Cycle and Cell Division": {
+    "patch_questions": {
+      "12": {
+        "question": "Pollen grain of plant has chromosome number 14. What will be the chromosome number and DNA content of leaf cell of this plant during the following stages : $G_{1}$, $S$, $G_{2}$ and metaphase?",
+        "options": [
+          "$G_{1}$ (Chr. No. 28, DNA $2n$) | $S$ (Chr. No. 14, DNA $n$) | $G_{2}$ (Chr. No. 14, DNA $2n$) | $M$ phase (Chr. No. 28, DNA $2n$)",
+          "$G_{1}$ (Chr. No. 28, DNA $2n$) | $S$ (Chr. No. 28, DNA $4n$) | $G_{2}$ (Chr. No. 28, DNA $4n$) | $M$ phase (Chr. No. 28, DNA $4n$)",
+          "$G_{1}$ (Chr. No. 28, DNA $2n$) | $S$ (Chr. No. 14, DNA $2n$) | $G_{2}$ (Chr. No. 28, DNA $2n$) | $M$ phase (Chr. No. 28, DNA $n$)",
+          "$G_{1}$ (Chr. No. 28, DNA $n$) | $S$ (Chr. No. 28, DNA $n$) | $G_{2}$ (Chr. No. 14, DNA $n$) | $M$ phase (Chr. No. 14, DNA $n$)"
+        ]
+      },
+      "13": {
+        "question": "The given graph shows the change in DNA content during various phases (A to D) in a typical mitotic cell cycle. Identify the phases and select the correct option.",
+        "options": [
+          "A: $G_{2}$, B: $G_{1}$, C: $S$, D: $M$",
+          "A: $G_{2}$, B: $S$, C: $G_{1}$, D: $M$",
+          "A: $G_{1}$, B: $S$, C: $G_{2}$, D: $M$",
+          "A: $M$, B: $G_{1}$, C: $S$, D: $G_{2}$"
+        ]
+      },
+      "69": {
+        "options": [
+          "(i), (ii), (iii) and (iv)",
+          "(iii) only",
+          "(iii) and (iv)",
+          "(iv) only"
+        ]
+      },
+      "94": {
+        "question": "Refer to the given figure.\nIdentify A, B and C and select the correct option.",
+        "stem_images": [
+          "images/4369eace1b6b14f46bd19dfa422b585d5d07662d37131a6fc424e010d20267a2.jpg",
+          "images/5eeb31c13fa742fce1d5a49fb4cdc6f5b503a4a125a7e095efcd72b021b175ab.jpg",
+          "images/7235a0800f61f8054d6b0063d453d502d5dfe2d37b146ce501a69597d59af5c5.jpg"
+        ],
+        "optionImages": null,
+        "options": [
+          "A: Prophase I, B: Metaphase I, C: Anaphase I",
+          "A: Metaphase I, B: Prophase II, C: Anaphase II",
+          "A: Metaphase I, B: Metaphase II, C: Anaphase II",
+          "A: Prophase II, B: Metaphase II, C: Anaphase II"
+        ]
+      }
+    }
+  },
+  "Breathing and Exchange of Gases": {
+    "insert_questions": [
+      {
+        "q_num": 6,
+        "topic": "14.1 Respiratory Organs",
+        "question": "Which of the following structures close the glottis during swallowing to prevent the entry of food into windpipe?",
+        "options": [
+          "Tongue",
+          "Epiglottis",
+          "Diaphragm",
+          "Larynx"
+        ]
+      },
+      {
+        "q_num": 24,
+        "topic": "14.2 Mechanism of Breathing",
+        "question": "Which of the following statement(s) is incorrect?",
+        "options": [
+          "As the diaphragm relaxes, air is expelled from the respiratory system.",
+          "Lungs are situated in the thoracic chamber which is anatomically an air-tight chamber.",
+          "Diaphragm arched upwards during inspiration.",
+          "Alveoli and their ducts form the respiratory part of respiratory system."
+        ]
+      },
+      {
+        "q_num": 41,
+        "topic": "14.3 Exchange of Gases",
+        "question": "Among the following, the partial pressure of oxygen is maximum in",
+        "options": [
+          "alveolar air",
+          "oxygenated blood",
+          "deoxygenated blood",
+          "atmospheric air."
+        ]
+      },
+      {
+        "q_num": 46,
+        "topic": "14.3 Exchange of Gases",
+        "question": "Which of the following would have the same $O_{2}$ content?",
+        "options": [
+          "Blood entering the lungs and blood leaving the lungs.",
+          "Blood entering the right side of the heart and blood leaving the right side of the heart.",
+          "Blood entering the right side of the heart and blood leaving the left side of the heart.",
+          "Blood entering the tissue capillaries and blood leaving the tissue capillaries."
+        ]
+      }
+    ],
+    "patch_questions": {
+      "5": {
+        "options": [
+          "(i): Prawn, (ii): Unio, (iii): Fish",
+          "(i): Necturus, (ii): Prawn, (iii): Frog",
+          "(i): Pila, (ii): Cockroach, (iii): Frog",
+          "(i): Necturus, (ii): Millipede, (iii): Toad"
+        ]
+      },
+      "18": {
+        "question": "Fill up the blanks in the following paragraph by selecting the correct option.\nThe movement of air into and out of the lungs is carried out by creating a (i) between the lungs and the atmosphere. Inspiration can occur if intra-pulmonary pressure is (ii) than the atmospheric pressure. Expiration takes place when the intra-pulmonary pressure is (iii) than the atmospheric pressure. Inspiration is initiated by the (iv) of diaphragm which (v) the volume of thoracic chamber in the antero-posterior axis.",
+        "options": [
+          "(i): concentration gradient, (ii): less, (iii): higher, (iv): relaxation, (v): increases",
+          "(i): concentration gradient, (ii): higher, (iii): less, (iv): contraction, (v): decreases",
+          "(i): pressure gradient, (ii): higher, (iii): less, (iv): relaxation, (v): decreases",
+          "(i): pressure gradient, (ii): less, (iii): higher, (iv): contraction, (v): increases"
+        ]
+      },
+      "23": {
+        "options": [
+          "Expiration takes place when intra-pulmonary pressure is higher than atmospheric pressure.",
+          "Contraction of external intercostal muscles decrease the volume of thoracic chamber.",
+          "Increase in pulmonary volume increases intra-pulmonary pressure.",
+          "All of these"
+        ]
+      },
+      "42": {
+        "question": "Concentration gradient for exchange of oxygen is from ____ to ____.",
+        "options": [
+          "alveoli, blood",
+          "tissue, blood",
+          "blood, alveoli",
+          "both (a) and (b)"
+        ]
+      },
+      "45": {
+        "options": [
+          "Alveoli are the primary sites of exchange of gases.",
+          "Solubility of $\\mathrm{CO}_{2}$ is 20-25 times higher than that of $\\mathrm{O}_{2}$ in blood.",
+          "The diffusion membrane of alveoli is made up of two layers.",
+          "Both (a) and (b)"
+        ]
+      }
+    }
+  },
+  "Body Fluids and Circulation": {
+    "insert_questions": [
+      {
+        "q_num": 45,
+        "topic": "15.1 Blood",
+        "question": "Identify the components labelled (A-C) in the given flow chart of the blood clotting process.",
+        "stem_images": [
+          "images/21cd306b212dd33131334ceb4760659492a8976c6c11e80e1fef4f25e2fb5edd.jpg"
+        ],
+        "options": [
+          "A: Thrombokinase, B: Thrombin, C: Fibrinogen",
+          "A: Thrombin, B: Prothrombinase, C: Thromboplastin",
+          "A: Fibrinogen, B: Prothrombinase, C: Thrombin",
+          "A: Thrombin, B: Fibrinogen, C: Prothrombinase"
+        ]
+      },
+      {
+        "q_num": 52,
+        "topic": "15.2 Lymph (Tissue Fluid)",
+        "question": "Which of the following statements is true for lymph?",
+        "options": [
+          "WBCs + serum",
+          "Blood - RBCs and some proteins",
+          "RBCs + WBCs + plasma",
+          "RBCs + proteins + platelets"
+        ]
+      },
+      {
+        "q_num": 57,
+        "topic": "15.3 Circulatory Pathways",
+        "question": "Open circulatory system is present in (i) and (ii).",
+        "options": [
+          "(i): platyhelminthes, (ii): molluscs",
+          "(i): arthropods, (ii): platyhelminthes",
+          "(i): annelids, (ii): arthropods",
+          "(i): arthropods, (ii): molluscs"
+        ]
+      },
+      {
+        "q_num": 65,
+        "topic": "15.3 Circulatory Pathways",
+        "question": "Read the given statements regarding human heart and choose the correct option.\n(i) Atrium and ventricle of the same side are separated by inter-ventricular septum.\n(ii) It is protected by a double walled membranous bag, pericardium, enclosing the pericardial fluid.\n(iii) It has four chambers, two relatively small upper chambers and two larger lower chambers.\n(iv) A thin, muscular wall called the inter-atrial septum separates the right and the left atria.",
+        "options": [
+          "(i) and (ii) are correct.",
+          "(i) and (iv) are correct.",
+          "(ii), (iii) and (iv) are correct.",
+          "All are correct."
+        ]
+      }
+    ],
+    "patch_questions": {
+      "5": {
+        "options": [
+          "Fibrinogens are needed for coagulation of blood.",
+          "Globulins are involved in defense mechanisms of the body.",
+          "Albumins help in osmotic balance.",
+          "Clotting factors are present in the plasma in an active form."
+        ]
+      },
+      "51": {
+        "options": [
+          "Cerebrospinal fluid",
+          "Pleural fluid",
+          "Pericardial fluid",
+          "Tissue fluid"
+        ]
+      },
+      "105": {
+        "question": "The blood pumped by the A ventricle enters the B artery, whereas the C ventricle pumps blood into the D.\nChoose the correct option for A, B, C and D.",
+        "options": [
+          "A-right, B-pulmonary, C-left, D-aorta",
+          "A-left, B-pulmonary, C-right, D-aorta",
+          "A-left, B-pulmonary, C-right, D-vena cava",
+          "A-right, B-pulmonary, C-left, D-vena cava"
+        ]
+      },
+      "116": {
+        "options": [
+          "Increases the rate of heart beat",
+          "Increases the strength of ventricular contraction",
+          "Increases the cardiac output",
+          "All of these"
+        ]
+      }
+    }
+  },
+  "Locomotion and Movement": {
+    "insert_questions": [
+      {
+        "q_num": 7,
+        "topic": "Types of Movement",
+        "question": "Passage of ova through female reproductive tract is facilitated by",
+        "options": [
+          "ciliary movement",
+          "amoeboid movement",
+          "flagellar movement",
+          "cyclosis."
+        ]
+      },
+      {
+        "q_num": 113,
+        "topic": "17.4 Joints",
+        "question": "Joint which permits only limited movements are",
+        "options": [
+          "fibrous joints",
+          "cartilaginous joints",
+          "saddle joints",
+          "all of these."
+        ]
+      },
+      {
+        "q_num": 114,
+        "topic": "17.4 Joints",
+        "question": "The joints between the carpal bones are",
+        "options": [
+          "gliding joints",
+          "hinge joints",
+          "saddle joints",
+          "pivot joints."
+        ]
+      }
+    ],
+    "patch_questions": {
+      "6": {
+        "options": [
+          "leucocytes",
+          "gametes",
+          "macrophages",
+          "both (a) and (c)."
+        ]
+      },
+      "38": {
+        "question": "A randomly arranged list of events that occur at neuromuscular junction to trigger muscle contraction is given here.\n(i) Receptor sites on sarcolemma\n(ii) Nerve impulse\n(iii) Release of Ca $^{2+}$ from sarcoplasmic reticulum\n(iv) The neurotransmitter acetylcholine is released\n(v) Sarcomere shorten\n(vi) Synaptic cleft\n(vii) Spread of impulses over sarcolemma on T-tubules\nWhich of the following gives the correct sequence of these steps?",
+        "options": [
+          "(ii) → (iv) → (i) → (vi) → (vii) → (iii) → (v)",
+          "(ii) → (iv) → (vi) → (i) → (vii) → (iii) → (v)",
+          "(i) → (ii) → (iii) → (iv) → (v) → (vi) → (vii)",
+          "(vii) → (vi) → (v) → (iv) → (iii) → (ii) → (i)"
+        ]
+      },
+      "79": {
+        "question": "How does $8^{\\text{th}}$, $9^{\\text{th}}$ and $10^{\\text{th}}$ (or false ribs) pair of ribs join the sternum?",
+        "options": [
+          "They do not articulate directly with the sternum but join the seventh rib with the help of fibrous cartilage.",
+          "They do not articulate directly with the sternum but join the seventh rib with the help of elastic cartilage.",
+          "They join sternum directly.",
+          "They do not articulate directly with the sternum but join the seventh rib with the help of hyaline cartilage."
+        ]
+      },
+      "80": {
+        "options": [
+          "A-(i), B-(ii), C-(iii)",
+          "A-(iii), B-(i), C-(ii)",
+          "A-(iii), B-(ii), C-(i)",
+          "A-(ii), B-(i), C-(iii)"
+        ]
+      },
+      "103": {
+        "question": "Identify the incorrectly matched pair.",
+        "options": [
+          "Sternum and ribs — Axial skeleton",
+          "Clavicle and glenoid cavity — Pelvic girdle",
+          "Humerus and ulna — Appendicular skeleton",
+          "Malleus and stapes — Ear ossicles"
+        ]
+      },
+      "112": {
+        "options": [
+          "(ii) and (iii)",
+          "(i) and (iv)",
+          "(v) only",
+          "(ii) only"
+        ]
+      }
+    }
+  }
+}
