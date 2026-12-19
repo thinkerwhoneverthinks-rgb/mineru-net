@@ -320,7 +320,12 @@ def audit_quizzy_json(
                 )
             else:
                 if q_o_imgs:
-                    bad_slots = [i + 1 for i in range(4) if i >= len(q_o_imgs) or not q_o_imgs[i]]
+                    bad_slots = [
+                        i + 1
+                        for i in range(4)
+                        if (i >= len(q_o_imgs) or not q_o_imgs[i])
+                        and not (i < len(q_opts) and str(q_opts[i]).strip())
+                    ]
                     if bad_slots:
                         add_issue(
                             ex_name,
