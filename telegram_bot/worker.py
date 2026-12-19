@@ -257,7 +257,19 @@ def process_single_pdf(
     # Free temporary rendered pages immediately
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    missing_diagrams = [missing_diags_map[k] for k in sorted(missing_diags_map)]
+    # Drop false missing_diagram warnings for questions that already have images after repairs
+    final_q_has_img: dict[int, bool] = {}
+    for ex in quizzy_json.get("chapters") or []:
+        for t in ex.get("topics") or []:
+            for q in t.get("questions") or []:
+                qn = int(q.get("originalNumber") or 0)
+                if q.get("image_url") or q.get("images") or any(bool(im) for im in (q.get("optionImages") or [])):
+                    final_q_has_img[qn] = True
+    missing_diagrams = [
+        missing_diags_map[k]
+        for k in sorted(missing_diags_map)
+        if not final_q_has_img.get(k, False)
+    ]
     elapsed_s = time.time() - t_start
 
     return {

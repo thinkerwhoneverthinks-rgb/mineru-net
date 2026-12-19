@@ -190,6 +190,17 @@ def _detect_page_sections(ocr_dir: Path | None, total_pages: int) -> tuple[int |
         # If there are pages strictly after the Answer Key page, those are trailing solutions
         if last_ak + 1 < total_pages:
             solution_start = last_ak + 1
+    else:
+        # Fallback for Allen PDFs with no ANSWER KEY page: detect HINTS/SOLUTIONS header/margin
+        for b in blocks:
+            p_idx = b.get("page_idx")
+            if p_idx is None:
+                continue
+            txt = str(b.get("text") or "")
+            if re.search(r"\bhints\s*(?:&|and)\s*solutions?\b|06-hints", txt, re.IGNORECASE):
+                pi = int(p_idx)
+                if 0 < pi < total_pages:
+                    solution_start = pi if solution_start is None else min(solution_start, pi)
     return last_q_page, ak_pages, solution_start
 
 
@@ -341,8 +352,8 @@ class GeminiVerifier:
                 opt_im = v["optionImages"]
                 if opt_im is None:
                     entry["optionImages"] = None
-                elif isinstance(opt_im, list) and len(opt_im) == 4 and all(str(x).strip() for x in opt_im):
-                    entry["optionImages"] = [str(x).strip() for x in opt_im]
+                elif isinstance(opt_im, list) and len(opt_im) == 4 and any(x and str(x).strip() for x in opt_im):
+                    entry["optionImages"] = [str(x).strip() if (x and str(x).strip()) else None for x in opt_im]
                     if "options" not in entry:
                         entry["options"] = ["", "", "", ""]
             if "topic" in v and str(v["topic"]).strip():
@@ -476,8 +487,8 @@ class GeminiVerifier:
             "3. Ensure multi-line statements ((i)-(iv), I-V, A-D) use `<br>` so every statement is on its own line.\n"
             "4. Where the book prints a table or columnar options, format it as a clean HTML `<table><thead><tr>...</tr></thead><tbody><tr>...</tr></tbody></table>` inside `question` and set `options` to `[\"A\",\"B\",\"C\",\"D\"]`.\n"
             "5. If ANY visible question has an important figure/diagram/graph in the image AND its JSON has `has_stem_image: false` (or missing option images), report it in `missing_diagrams` with its exact 1-based PDF `page`, `q_num`, and short `description`.\n"
-            "6. Option images stuck in stem: if a question has 4 option graphs/diagrams inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []`, `\"optionImages\": [\"images/a.jpg\", \"images/b.jpg\", \"images/c.jpg\", \"images/d.jpg\"]` in exact printed `(a),(b),(c),(d)` order (`top-left → top-right → bottom-left → bottom-right`), and `\"options\": [\"\", \"\", \"\", \"\"]`.\n"
-            "7. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, page border, logo, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`.\n"
+            "6. Option images stuck in stem (incl. mixed text + image options): if a question has option graphs/diagrams inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []` and `\"optionImages\"` of length 4 in exact printed `(a)-(d)`/`(1)-(4)` order (use `null` for text-only options like `(4) 1 & 3 both`), keeping any printed option text inside `\"options\"` (or `[\"\",\"\",\"\",\"\"]` if pure images). QUIZZY renders BOTH text and image together inside each option.\n"
+            "7. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, page border, logo, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`. Do NOT drop real question/option graphs.\n"
             "8. Return STRICT JSON ONLY:\n"
             '   {"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0, "stem_images": [], "optionImages": ["..."]}}, '
             '"insert_questions": [{"q_num": 7, "topic": "...", "exam_name": null, "question": "...", "options": ["...","...","...","..."]}], '
@@ -598,8 +609,8 @@ class GeminiVerifier:
                 "6. No extra text in questions or options; everything matches the PDF.\n"
                 "7. Number of topics matches the PDF (no extra or missing topic).\n"
                 "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n"
-                "9. Option images stuck in stem: if a question has 4 option graphs/diagrams stuck inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []`, `\"optionImages\": [\"images/a.jpg\", \"images/b.jpg\", \"images/c.jpg\", \"images/d.jpg\"]` in the exact printed `(a),(b),(c),(d)` order (`top-left → top-right → bottom-left → bottom-right`), and `\"options\": [\"\", \"\", \"\", \"\"]`.\n"
-                "10. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, logo, border, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`.\n\n"
+                "9. Option images stuck in stem (incl. mixed text + image options): if a question has option graphs/diagrams inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []` and `\"optionImages\"` of length 4 in exact printed `(a)-(d)`/`(1)-(4)` order (use `null` for text-only options like `(4) 1 & 3 both`), keeping any printed option text inside `\"options\"` (or `[\"\",\"\",\"\",\"\"]` if pure images). QUIZZY renders BOTH text and image together inside each option.\n"
+                "10. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, logo, border, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`. Do NOT drop real question/option graphs.\n\n"
                 "Return STRICT JSON ONLY containing ONLY questions that need fixes:\n"
                 '{"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
                 '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '

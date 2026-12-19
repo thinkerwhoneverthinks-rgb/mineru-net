@@ -528,7 +528,9 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             for md in missing_diags:
                 pg_txt = f"p.{md['page']}" if md.get("page") else "page ?"
                 summary_lines.append(f"  - Q.{md['q_num']} ({pg_txt}): {md.get('description', 'diagram')}")
-            summary_lines.append("💡 Send /recrop to re-send ONLY those page(s) to MinerU and update HTML/ZIP.")
+            summary_lines.append("💡 Send /recrop (flagged pages) or /recrop p6 (any page number) to re-crop via MinerU.")
+        else:
+            summary_lines.append("💡 Need a page re-cropped manually? Send /recrop p<page> (e.g. /recrop p6).")
         if res.get("ai_note"):
             summary_lines.append(f"⚠️ {res['ai_note']}")
         await app.bot.send_message(chat_id=job.chat_id, text="\n".join(summary_lines))
