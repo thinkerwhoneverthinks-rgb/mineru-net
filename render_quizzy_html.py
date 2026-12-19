@@ -191,11 +191,11 @@ def build_question_cafe_html(
         .math-tex, mjx-container:not([display="true"]) {{ display: inline-block; max-width: 100%; overflow-x: auto; overflow-y: hidden; vertical-align: middle; -webkit-overflow-scrolling: touch; scrollbar-width: none !important; -ms-overflow-style: none !important; }}
         .math-tex::-webkit-scrollbar, mjx-container::-webkit-scrollbar, .katex::-webkit-scrollbar, .katex-display::-webkit-scrollbar, mjx-container[jax="CHTML"][display="true"]::-webkit-scrollbar {{ display: none !important; width: 0 !important; height: 0 !important; background: transparent !important; }}
         .standalone-nav-actions {{ display: flex; align-items: center; gap: 0.5rem; margin-left: auto; }}
-        .question-text table th, .question-text table td, .q-text table th, .q-text table td {{ word-break: normal !important; overflow-wrap: break-word; }}
-        .question-text table.data-table {{ width: 100%; border-collapse: collapse; }}
-        .question-text table.data-table th {{ white-space: nowrap; text-align: left; padding: 0.65rem 0.9rem; }}
-        .question-text table.data-table td {{ width: auto !important; padding: 0.6rem 0.9rem; vertical-align: middle; }}
-        .question-text table.data-table td.td-label {{ width: auto !important; min-width: 2.5rem !important; text-align: center; }}
+        .question-text table th, .question-text table td, .q-text table th, .q-text table td, .explanation-text table th, .explanation-text table td, .q-explain-text table th, .q-explain-text table td {{ word-break: normal !important; overflow-wrap: break-word; }}
+        .question-text table.data-table, .explanation-text table.data-table {{ width: 100%; border-collapse: collapse; }}
+        .question-text table.data-table th, .explanation-text table.data-table th {{ white-space: nowrap; text-align: left; padding: 0.65rem 0.9rem; }}
+        .question-text table.data-table td, .explanation-text table.data-table td {{ width: auto !important; padding: 0.6rem 0.9rem; vertical-align: middle; }}
+        .question-text table.data-table td.td-label, .explanation-text table.data-table td.td-label {{ width: auto !important; min-width: 2.5rem !important; text-align: center; }}
         .option-table-after-image {{ margin-top: 0.75rem; }}
         .standalone-pill-btn {{
             background: var(--bg-card);

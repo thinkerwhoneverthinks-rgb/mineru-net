@@ -157,6 +157,42 @@ def _sanitize_missing_diagrams(raw_items: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _detect_page_sections(ocr_dir: Path | None, total_pages: int) -> tuple[int | None, list[int], int | None]:
+    """Return (last_q_page_0idx, ak_pages_0idx_sorted, solution_start_0idx)."""
+    if ocr_dir is None or total_pages <= 0:
+        return None, [], None
+    cl_files = sorted(ocr_dir.glob("*_content_list.json"))
+    if not cl_files:
+        return None, [], None
+    try:
+        blocks = json.loads(cl_files[0].read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, [], None
+
+    anchors = _build_pdf_anchor_index(blocks, DEFAULT_RULES)
+    q_pages = [
+        int(it["page_idx"])
+        for items in (anchors.get("q_anchors") or {}).values()
+        for it in items
+        if it.get("page_idx") is not None
+    ]
+    ak_pages = sorted(
+        {
+            int(it["page_idx"])
+            for it in (anchors.get("ak_anchors") or [])
+            if it.get("page_idx") is not None and 0 <= int(it["page_idx"]) < total_pages
+        }
+    )
+    last_q_page = max(q_pages) if q_pages else None
+    solution_start: int | None = None
+    if ak_pages:
+        last_ak = max(ak_pages)
+        # If there are pages strictly after the Answer Key page, those are trailing solutions
+        if last_ak + 1 < total_pages:
+            solution_start = last_ak + 1
+    return last_q_page, ak_pages, solution_start
+
+
 def _summarize_patch(clean: dict[str, Any]) -> list[str]:
     items: list[str] = []
     for qn in sorted((int(k) for k in (clean.get("patch_questions") or {}))):
@@ -168,6 +204,10 @@ def _summarize_patch(clean: dict[str, Any]) -> list[str]:
             tags.append("rm-img")
         elif "question" in fields and "<table" in str(fields["question"]).lower():
             tags.append("table")
+        if "explanation" in fields:
+            tags.append("ex-table" if "<table" in str(fields["explanation"]).lower() else "ex")
+        if "explanation_images" in fields:
+            tags.append("ex-img" if fields["explanation_images"] else "rm-ex-img")
         items.append(f"Q.{qn} ({','.join(tags)})" if tags else f"Q.{qn}")
     for ins in (clean.get("insert_questions") or []):
         items.append(f"+Q.{ins['q_num']}")
@@ -313,6 +353,10 @@ class GeminiVerifier:
                 ci = _normalize_correct_idx(v["correct"])
                 if ci is not None:
                     entry["correct"] = ci
+            if "explanation" in v and v["explanation"] is not None:
+                entry["explanation"] = _clean_ai_text(v["explanation"])
+            if "explanation_images" in v and isinstance(v["explanation_images"], list):
+                entry["explanation_images"] = [str(x).strip() for x in v["explanation_images"] if str(x).strip()]
             if entry:
                 clean_patch_qs[str(qn)] = entry
 
@@ -375,13 +419,24 @@ class GeminiVerifier:
         audit_dir: Path,
         repairs_path: Path,
         tmp_dir: Path,
+        ocr_dir: Path | None = None,
     ) -> tuple[int, list[dict[str, Any]], list[str]]:
-        """Step 2: Fix _audit/ flaws + verify topics + verify last 2 Qs & ANSWER KEY boundary."""
+        """Step 2: Fix _audit/ flaws + verify topics + verify last question page & ANSWER KEY page."""
         tmp_dir.mkdir(parents=True, exist_ok=True)
         doc = fitz.open(pdf_path)
         tail_imgs: list[Path] = []
         try:
-            for p_idx in range(max(0, len(doc) - 2), len(doc)):
+            total_pages = len(doc)
+            last_q_page, ak_pages, _sol_start = _detect_page_sections(ocr_dir, total_pages)
+            target_pages: list[int] = []
+            if last_q_page is not None and 0 <= last_q_page < total_pages:
+                target_pages.append(last_q_page)
+            for ap in ak_pages[:2]:
+                if ap not in target_pages:
+                    target_pages.append(ap)
+            if not target_pages:
+                target_pages = list(range(max(0, total_pages - 2), total_pages))
+            for p_idx in sorted(set(target_pages))[:3]:
                 out_p = tmp_dir / f"tail_p{p_idx + 1:02d}.png"
                 doc[p_idx].get_pixmap(dpi=150).save(str(out_p))
                 tail_imgs.append(out_p)
@@ -454,8 +509,9 @@ class GeminiVerifier:
         repairs_path: Path,
         tmp_dir: Path,
         pages_per_batch: int = 4,
+        solution_pages_per_batch: int = 6,
     ) -> tuple[int, list[dict[str, Any]], list[str]]:
-        """Step 3: Word-for-word verification of EVERY question across PDF pages in 4-page batches."""
+        """Step 3: Word-for-word check of Questions (4 pages/batch) + Solutions (6 pages/batch if present)."""
         pages_dir = tmp_dir / "full_pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
         doc = fitz.open(pdf_path)
@@ -468,6 +524,13 @@ class GeminiVerifier:
                 rendered.append(out_p)
         finally:
             doc.close()
+
+        last_q_page, ak_pages, solution_start = _detect_page_sections(ocr_dir, len(rendered))
+        q_section_end = (max(ak_pages) + 1) if ak_pages else len(rendered)
+        if solution_start is not None:
+            q_section_end = min(q_section_end, solution_start)
+        q_section_end = max(1, min(len(rendered), q_section_end))
+        has_solutions = solution_start is not None and solution_start < len(rendered)
 
         # Map each q_num -> page_idx (0-based) using MinerU content_list anchors
         q_to_page: dict[int, int] = {}
@@ -490,14 +553,16 @@ class GeminiVerifier:
         total_changes = 0
         all_missing_diags: dict[int, dict[str, Any]] = {}
         change_log: list[str] = []
-        batch_sz = max(2, int(pages_per_batch))
-        total_batches = (len(rendered) + batch_sz - 1) // batch_sz
 
-        for b_idx, start_p in enumerate(range(0, len(rendered), batch_sz), start=1):
-            end_p = min(len(rendered), start_p + batch_sz)
-            batch_imgs = list(rendered[start_p:end_p])
-            # Include ANSWER KEY page in the final batch if not already present
-            include_ak = end_p == len(rendered)
+        # --- Pass 3A: Question pages (4 pages/batch up through ANSWER KEY) ---
+        q_pages = rendered[:q_section_end]
+        batch_sz = max(2, int(pages_per_batch))
+        total_q_batches = (len(q_pages) + batch_sz - 1) // batch_sz
+
+        for b_idx, start_p in enumerate(range(0, len(q_pages), batch_sz), start=1):
+            end_p = min(len(q_pages), start_p + batch_sz)
+            batch_imgs = list(q_pages[start_p:end_p])
+            include_ak = end_p == len(q_pages)
             batch_qs = [
                 {
                     "q_num": q["originalNumber"],
@@ -512,7 +577,7 @@ class GeminiVerifier:
                 }
                 for q in all_qs
                 if (start_p <= q_to_page.get(int(q["originalNumber"]), start_p) < end_p)
-                or (int(q["originalNumber"]) not in q_to_page and b_idx == total_batches)
+                or (int(q["originalNumber"]) not in q_to_page and b_idx == total_q_batches)
             ]
             if not batch_qs and not include_ak:
                 continue
@@ -524,12 +589,12 @@ class GeminiVerifier:
                 f"Known topics (preserve exact numbering & names; no extra or missing topics): {json.dumps(known_topics, ensure_ascii=False)}\n\n"
                 "Compare EVERY question below WORD-FOR-WORD against the attached PDF page PNG(s):\n"
                 f"{json.dumps(batch_qs, ensure_ascii=False)}\n\n"
-                "Check all 8 rules:\n"
+                "Check all 10 rules:\n"
                 "1. OCR typos, missing words/variables/symbols, broken LaTeX `$...$`, or missing blanks `______`.\n"
                 "2. Clean statement formatting: every `(i)`, `(ii)`, `I.`, `II.`, `A.`, `B.`, Assertion/Reason line separated cleanly with `<br>`.\n"
                 "3. HTML `<table>` formatting wherever the book has a table OR columnar options (move the `(a)-(d)` / `(1)-(4)` table into `question` with `<thead>`/`<tbody>` and set `options` to `[\"A\",\"B\",\"C\",\"D\"]`).\n"
                 "4. Every option matches the PDF in the exact printed order without leaked headers (`Biology |`, `mtG`, `Team Kohinoor`, `(Page ...)`) or reverse-page bleed.\n"
-                "5. " + ("Verify `correct` (0..3) for EVERY question in the chapter against the printed `ANSWER KEY` on the last page!" if include_ak else "Do not alter `correct` unless clearly wrong from the visible page.") + "\n"
+                "5. " + ("Verify `correct` (0..3) for EVERY question in the chapter against the printed `ANSWER KEY` on the attached page!" if include_ak else "Do not alter `correct` unless clearly wrong from the visible page.") + "\n"
                 "6. No extra text in questions or options; everything matches the PDF.\n"
                 "7. Number of topics matches the PDF (no extra or missing topic).\n"
                 "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n"
@@ -540,8 +605,8 @@ class GeminiVerifier:
                 '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '
                 '"missing_diagrams": [{"q_num": 68, "page": 6, "description": "nephron diagram"}]}'
             )
-            self._emit(f"🔎 Step 3/3: Deep checking pages {start_p + 1}–{end_p} (batch {b_idx}/{total_batches}, {len(batch_qs)} Qs)...")
-            raw = self.generate_json(prompt, batch_imgs, label=f"deep_p{start_p + 1}-{end_p}")
+            self._emit(f"🔎 Step 3A/3: Deep checking Q pages {start_p + 1}–{end_p} (batch {b_idx}/{total_q_batches}, {len(batch_qs)} Qs)...")
+            raw = self.generate_json(prompt, batch_imgs, label=f"deep_q_p{start_p + 1}-{end_p}")
             clean = self._sanitize_patch(
                 raw,
                 default_topic=default_topic,
@@ -559,9 +624,58 @@ class GeminiVerifier:
                 change_log.extend(_summarize_patch(clean))
             for md in _sanitize_missing_diagrams(raw.get("missing_diagrams")):
                 all_missing_diags[int(md["q_num"])] = md
-            # Free processed page PNGs promptly for large 25-30+ page PDFs
             for used_png in batch_imgs:
-                if used_png != rendered[-1]:
+                try:
+                    used_png.unlink()
+                except OSError:
+                    pass
+
+        # --- Pass 3B: Trailing Solution / Explanation pages (6 pages/batch, only if present) ---
+        if has_solutions and solution_start is not None:
+            sol_pages = rendered[solution_start:]
+            sol_sz = max(2, int(solution_pages_per_batch))
+            total_sol_batches = (len(sol_pages) + sol_sz - 1) // sol_sz
+            all_ex_qs = [
+                {
+                    "q_num": q["originalNumber"],
+                    "explanation": q.get("explanation") or "",
+                    "explanation_images": ([q["explanation_image"]] if q.get("explanation_image") else [])
+                    + list(q.get("explanation_images") or []),
+                }
+                for q in all_qs
+                if q.get("explanation") or q.get("explanation_image") or q.get("explanation_images")
+            ]
+            for sb_idx, s_off in enumerate(range(0, len(sol_pages), sol_sz), start=1):
+                e_off = min(len(sol_pages), s_off + sol_sz)
+                batch_imgs = list(sol_pages[s_off:e_off])
+                abs_start = solution_start + s_off + 1
+                abs_end = solution_start + e_off
+                sol_prompt = (
+                    f"DEEP SOLUTION/EXPLANATION VERIFICATION — Chapter '{quizzy_json.get('name')}', "
+                    f"Solution PDF pages {abs_start}–{abs_end} of {len(rendered)}.\n\n"
+                    "Current extracted explanations JSON (only check explanations visible on these attached solution pages):\n"
+                    f"{json.dumps(all_ex_qs, ensure_ascii=False)[:18000]}\n\n"
+                    "Check every visible solution on these pages:\n"
+                    "1. Fix OCR typos, missing words/steps, broken LaTeX `$...$`, and use `<br>` between steps.\n"
+                    "2. Format any table inside a solution as clean semantic HTML `<table><thead><tr>...</tr></thead><tbody><tr>...</tr></tbody></table>`.\n"
+                    "3. Verify `explanation_images` placement: remove unrelated/watermark images (`\"explanation_images\": []`) and fix wrong question assignments if swapped.\n"
+                    "4. If a solution on these pages has an important diagram NOT present in `explanation_images`, report it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{abs_start} and {abs_end}" + "), `q_num`, and `description`.\n"
+                    "5. If a solution is shifted onto the wrong `q_num` or missing/truncated, patch `patch_questions[q_num].explanation` cleanly.\n\n"
+                    "Return STRICT JSON ONLY containing ONLY questions whose explanation needs changes:\n"
+                    '{"patch_questions": {"<q_num>": {"explanation": "...", "explanation_images": ["images/..."]}}, '
+                    '"missing_diagrams": [{"q_num": 12, "page": 14, "description": "solution FBD diagram"}]}'
+                )
+                self._emit(f"🧾 Step 3B/3: Deep checking solution pages {abs_start}–{abs_end} (batch {sb_idx}/{total_sol_batches})...")
+                raw_sol = self.generate_json(sol_prompt, batch_imgs, label=f"deep_sol_p{abs_start}-{abs_end}")
+                clean_sol = self._sanitize_patch(raw_sol, default_topic=default_topic)
+                s_cnt = len(clean_sol["patch_questions"])
+                if s_cnt > 0:
+                    _merge_repairs_into_file(repairs_path, clean_sol)
+                    total_changes += s_cnt
+                    change_log.extend(_summarize_patch(clean_sol))
+                for md in _sanitize_missing_diagrams(raw_sol.get("missing_diagrams")):
+                    all_missing_diags[int(md["q_num"])] = md
+                for used_png in batch_imgs:
                     try:
                         used_png.unlink()
                     except OSError:

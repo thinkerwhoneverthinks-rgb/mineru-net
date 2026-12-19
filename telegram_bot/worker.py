@@ -205,6 +205,7 @@ def process_single_pdf(
                 audit_dir=out_dir / "_audit",
                 repairs_path=repairs_path,
                 tmp_dir=tmp_dir,
+                ocr_dir=ocr_dir,
             )
             for md in flaw_missing:
                 missing_diags_map[int(md["q_num"])] = md
@@ -227,6 +228,7 @@ def process_single_pdf(
                     repairs_path=repairs_path,
                     tmp_dir=tmp_dir,
                     pages_per_batch=pages_per_batch,
+                    solution_pages_per_batch=int(os.environ.get("SOLUTION_PAGES_PER_BATCH", "6")),
                 )
                 for md in deep_missing:
                     missing_diags_map[int(md["q_num"])] = md

@@ -1914,6 +1914,18 @@ def convert_mineru_dir(
                         q_obj.pop("optionImages", None)
                     elif opt_img_patch != "KEEP" and isinstance(opt_img_patch, list):
                         q_obj["optionImages"] = [register_img(im) if im else None for im in opt_img_patch]
+                    if "explanation" in p_cfg and p_cfg["explanation"] is not None:
+                        q_obj["explanation"] = str(p_cfg["explanation"])
+                    if "explanation_images" in p_cfg:
+                        ex_im_patch = p_cfg["explanation_images"]
+                        q_obj.pop("explanation_image", None)
+                        q_obj.pop("explanation_images", None)
+                        if isinstance(ex_im_patch, list) and ex_im_patch:
+                            reg_ex = [register_img(im) for im in ex_im_patch if im]
+                            if len(reg_ex) == 1:
+                                q_obj["explanation_image"] = reg_ex[0]
+                            elif len(reg_ex) > 1:
+                                q_obj["explanation_images"] = reg_ex
                     repaired_questions += 1
 
                 record_warnings(q_obj)
