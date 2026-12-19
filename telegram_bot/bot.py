@@ -17,15 +17,17 @@ import json
 import os
 import shutil
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -37,6 +39,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ai_repair import load_dotenv
+from telegram_bot.gemini_verifier import SELECTABLE_MODELS, build_model_chain
 from telegram_bot.quota_tracker import QuotaTracker
 
 
@@ -87,6 +90,7 @@ class PdfJob:
     file_id: str
     file_name: str
     mode: str
+    primary_model: str
     status_message_id: int
 
 
@@ -96,12 +100,34 @@ class BotState:
         self.pending_names: list[str] = []
         self.active_name: str | None = None
         self.user_modes: dict[int, str] = {}
+        self.user_models: dict[int, str] = {}
         self.default_mode: str = os.environ.get("DEFAULT_MODE", "deep").strip().lower()
         if self.default_mode not in ("fast", "deep"):
             self.default_mode = "deep"
 
     def get_mode(self, chat_id: int) -> str:
         return self.user_modes.get(chat_id, self.default_mode)
+
+    def get_model(self, chat_id: int) -> str:
+        return self.user_models.get(chat_id, "auto")
+
+
+def _model_label(model_key: str) -> str:
+    for k, label in SELECTABLE_MODELS:
+        if k == model_key:
+            return label
+    return model_key
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
 
 
 STATE = BotState()
@@ -112,15 +138,18 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("⛔ Unauthorized user.")
         return
     mode = STATE.get_mode(update.effective_chat.id)
+    chosen_model = STATE.get_model(update.effective_chat.id)
     text = (
         "👋 *MinerU + Gemini QUIZZY Bot*\n\n"
         "Send 1 or more PDF chapters. I will process them **one by one** and return:\n"
         "1. `.zip` (`JSON + HTML + repairs + images/`)\n"
         "2. Standalone `.html` (with embedded base64 images)\n"
-        "3. Live Gemini RPM / TPM / RPD usage report\n\n"
+        "3. Live Gemini RPM / TPM / RPD usage report + patch log\n\n"
         f"Current mode: *{mode.upper()}*\n"
-        f"Top model chain: `{' → '.join(MODELS_LIST)}`\n\n"
+        f"Selected model: *{_model_label(chosen_model)}*\n"
+        f"Fallback chain: `{' → '.join(build_model_chain(chosen_model, MODELS_LIST))}`\n\n"
         "Commands:\n"
+        "• `/model` — Pick primary Gemini model (tap buttons)\n"
         "• `/mode deep` — Full 3-step (MinerU + Flaws + Page-by-Page Check)\n"
         "• `/mode fast` — MinerU + Flaws & Tail Boundary only\n"
         "• `/recrop` — Re-send missing-diagram page(s) to MinerU & update HTML/ZIP\n"
@@ -129,6 +158,45 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• `/help` — Show all commands"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    chat_id = update.effective_chat.id
+    cur = STATE.get_model(chat_id)
+    rows = []
+    for key, label in SELECTABLE_MODELS:
+        prefix = "✅ " if key == cur else ""
+        rows.append([InlineKeyboardButton(f"{prefix}{label}", callback_data=f"model:{key}")])
+    markup = InlineKeyboardMarkup(rows)
+    await update.message.reply_text(
+        f"Select your primary Gemini model (auto-falls back on daily 20/20 RPD limit):\n"
+        f"Current: *{_model_label(cur)}*",
+        parse_mode="Markdown",
+        reply_markup=markup,
+    )
+
+
+async def handle_model_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    if not _is_authorized(update):
+        await query.answer("Unauthorized", show_alert=True)
+        return
+    await query.answer()
+    choice = query.data.split(":", 1)[1].strip()
+    valid_keys = {k for k, _ in SELECTABLE_MODELS}
+    if choice not in valid_keys:
+        return
+    chat_id = update.effective_chat.id
+    STATE.user_models[chat_id] = choice
+    chain = " → ".join(build_model_chain(choice, MODELS_LIST))
+    await query.edit_message_text(
+        f"✅ Model set to *{_model_label(choice)}*\nFallback chain: `{chain}`",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_mode(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -305,11 +373,12 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     chat_id = update.effective_chat.id
     mode = STATE.get_mode(chat_id)
+    primary_model = STATE.get_model(chat_id)
     job_id = uuid.uuid4().hex[:10]
     pos = len(STATE.pending_names) + (1 if STATE.active_name else 0) + 1
 
     status_msg = await update.message.reply_text(
-        f"📥 Queued #{pos}: `{doc.file_name}` (mode: *{mode.upper()}*)",
+        f"📥 Queued #{pos}: `{doc.file_name}` (mode: *{mode.upper()}*, model: *{_model_label(primary_model)}*)",
         parse_mode="Markdown",
     )
     job = PdfJob(
@@ -318,6 +387,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         file_id=doc.file_id,
         file_name=doc.file_name,
         mode=mode,
+        primary_model=primary_model,
         status_message_id=status_msg.message_id,
     )
     STATE.pending_names.append(doc.file_name)
@@ -394,18 +464,23 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             str(status_file),
             "--mode",
             job.mode,
+            "--primary-model",
+            job.primary_model,
             "--pages-per-batch",
             str(os.environ.get("DEEP_PAGES_PER_BATCH", "4")),
         ]
+        job_t0 = time.time()
         proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env)
-        last_status = ""
+        last_shown = ""
         while proc.returncode is None:
             if status_file.is_file():
                 cur = status_file.read_text(encoding="utf-8", errors="ignore").strip()
-                if cur and cur != last_status:
-                    last_status = cur
-                    await _safe_edit(app, job.chat_id, job.status_message_id, cur)
-            await asyncio.sleep(3)
+                elapsed = _fmt_elapsed(time.time() - job_t0)
+                shown = f"{cur}\n⏱ Elapsed: {elapsed}" if cur else f"⏱ Elapsed: {elapsed}"
+                if shown != last_shown:
+                    last_shown = shown
+                    await _safe_edit(app, job.chat_id, job.status_message_id, shown)
+            await asyncio.sleep(5)
 
         if not result_path.is_file():
             raise RuntimeError(f"Worker exited with code {proc.returncode} without result.json")
@@ -432,12 +507,21 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         )
 
         summary_lines = [
-            f"✅ Done: {res['chapter']} ({res['total_questions']} Qs, mode={res['mode'].upper()})",
+            f"✅ Done: {res['chapter']} ({res['total_questions']} Qs, mode={res['mode'].upper()}, ⏱ {res.get('elapsed_text', '?')})",
+            f"• Model: {_model_label(res.get('primary_model') or job.primary_model)}",
             f"• Topics ({len(res['topics'])}): {', '.join(res['topics'])}",
             f"• Issues: {res['before_issues']} → {res['after_issues']}",
             f"• AI patches: flaw/tail={res['flaw_changes']}, deep={res['deep_changes']}",
-            res["quota_text"],
         ]
+        flaw_sum = res.get("flaw_summary") or []
+        deep_sum = res.get("deep_summary") or []
+        if flaw_sum:
+            preview = ", ".join(flaw_sum[:20]) + (" ..." if len(flaw_sum) > 20 else "")
+            summary_lines.append(f"  - Flaw/Tail: {preview}")
+        if deep_sum:
+            preview = ", ".join(deep_sum[:25]) + (" ..." if len(deep_sum) > 25 else "")
+            summary_lines.append(f"  - Deep-check: {preview}")
+        summary_lines.append(res["quota_text"])
         missing_diags = res.get("missing_diagrams") or []
         if missing_diags:
             summary_lines.append(f"⚠️ Missing diagrams flagged ({len(missing_diags)}):")
@@ -500,16 +584,19 @@ async def build_and_run() -> None:
     )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("recrop", cmd_recrop))
+    app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
 
     await app.initialize()
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Intro, current mode & model chain"),
+            BotCommand("model", "Choose Gemini model (tap buttons)"),
             BotCommand("mode", "Switch mode: /mode deep or /mode fast"),
             BotCommand("recrop", "Re-send missing-diagram page(s) to MinerU"),
             BotCommand("quota", "Show today's per-model Gemini RPM/TPM/RPD"),

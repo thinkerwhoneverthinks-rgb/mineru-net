@@ -40,6 +40,27 @@ DEFAULT_MODEL_PREFERENCES = [
     "gemini-helium",
     "gemini-3.8-flash",
 ]
+SELECTABLE_MODELS: list[tuple[str, str]] = [
+    ("auto", "Auto (Hydrogen → Helium → 3.8 Flash)"),
+    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+    ("gemini-helium", "Gemini Helium"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ("gemini-3.6-flash", "Gemini 3.6 Flash"),
+    ("gemini-3-flash", "Gemini 3 Flash"),
+]
+
+
+def build_model_chain(primary: str | None, default_chain: list[str] | None = None) -> list[str]:
+    """Put manually chosen model first, keeping top models after it for auto-fallback."""
+    base = list(default_chain or DEFAULT_MODEL_PREFERENCES)
+    pref = (primary or "").strip()
+    if not pref or pref.lower() == "auto":
+        return base
+    chain = [pref]
+    for m in base:
+        if _norm_name(m) != _norm_name(pref):
+            chain.append(m)
+    return chain
 DAILY_QUOTA_HINTS = ("perday", "per day", "rpd", "daily quota", "requests per day", "generate_content_free_tier_requests")
 RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", re.IGNORECASE)
 RETRY_IN_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
@@ -134,6 +155,28 @@ def _sanitize_missing_diagrams(raw_items: Any) -> list[dict[str, Any]]:
         seen.add(qn)
         out.append({"q_num": qn, "page": page, "description": desc})
     return out
+
+
+def _summarize_patch(clean: dict[str, Any]) -> list[str]:
+    items: list[str] = []
+    for qn in sorted((int(k) for k in (clean.get("patch_questions") or {}))):
+        fields = clean["patch_questions"][str(qn)]
+        tags = []
+        if "optionImages" in fields and fields["optionImages"]:
+            tags.append("optionImages")
+        elif "stem_images" in fields and fields["stem_images"] == []:
+            tags.append("rm-img")
+        elif "question" in fields and "<table" in str(fields["question"]).lower():
+            tags.append("table")
+        items.append(f"Q.{qn} ({','.join(tags)})" if tags else f"Q.{qn}")
+    for ins in (clean.get("insert_questions") or []):
+        items.append(f"+Q.{ins['q_num']}")
+    for dq in (clean.get("delete_questions") or []):
+        items.append(f"-Q.{dq}")
+    ak_keys = sorted(int(k) for k in (clean.get("answer_key_patches") or {}))
+    if ak_keys:
+        items.append("AK:" + ",".join(f"Q.{k}" for k in ak_keys))
+    return items
 
 
 class GeminiVerifier:
@@ -332,7 +375,7 @@ class GeminiVerifier:
         audit_dir: Path,
         repairs_path: Path,
         tmp_dir: Path,
-    ) -> tuple[int, list[dict[str, Any]]]:
+    ) -> tuple[int, list[dict[str, Any]], list[str]]:
         """Step 2: Fix _audit/ flaws + verify topics + verify last 2 Qs & ANSWER KEY boundary."""
         tmp_dir.mkdir(parents=True, exist_ok=True)
         doc = fitz.open(pdf_path)
@@ -378,8 +421,10 @@ class GeminiVerifier:
             "3. Ensure multi-line statements ((i)-(iv), I-V, A-D) use `<br>` so every statement is on its own line.\n"
             "4. Where the book prints a table or columnar options, format it as a clean HTML `<table><thead><tr>...</tr></thead><tbody><tr>...</tr></tbody></table>` inside `question` and set `options` to `[\"A\",\"B\",\"C\",\"D\"]`.\n"
             "5. If ANY visible question has an important figure/diagram/graph in the image AND its JSON has `has_stem_image: false` (or missing option images), report it in `missing_diagrams` with its exact 1-based PDF `page`, `q_num`, and short `description`.\n"
-            "6. Return STRICT JSON ONLY:\n"
-            '   {"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
+            "6. Option images stuck in stem: if a question has 4 option graphs/diagrams inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []`, `\"optionImages\": [\"images/a.jpg\", \"images/b.jpg\", \"images/c.jpg\", \"images/d.jpg\"]` in exact printed `(a),(b),(c),(d)` order (`top-left → top-right → bottom-left → bottom-right`), and `\"options\": [\"\", \"\", \"\", \"\"]`.\n"
+            "7. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, page border, logo, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`.\n"
+            "8. Return STRICT JSON ONLY:\n"
+            '   {"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0, "stem_images": [], "optionImages": ["..."]}}, '
             '"insert_questions": [{"q_num": 7, "topic": "...", "exam_name": null, "question": "...", "options": ["...","...","...","..."]}], '
             '"delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '
             '"missing_diagrams": [{"q_num": 68, "page": 6, "description": "nephron diagram"}]}\n'
@@ -399,7 +444,7 @@ class GeminiVerifier:
         if count > 0:
             _merge_repairs_into_file(repairs_path, clean)
         missing_diags = _sanitize_missing_diagrams(raw.get("missing_diagrams"))
-        return count, missing_diags
+        return count, missing_diags, _summarize_patch(clean)
 
     def run_deep_page_verification(
         self,
@@ -409,7 +454,7 @@ class GeminiVerifier:
         repairs_path: Path,
         tmp_dir: Path,
         pages_per_batch: int = 4,
-    ) -> tuple[int, list[dict[str, Any]]]:
+    ) -> tuple[int, list[dict[str, Any]], list[str]]:
         """Step 3: Word-for-word verification of EVERY question across PDF pages in 4-page batches."""
         pages_dir = tmp_dir / "full_pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
@@ -444,6 +489,7 @@ class GeminiVerifier:
 
         total_changes = 0
         all_missing_diags: dict[int, dict[str, Any]] = {}
+        change_log: list[str] = []
         batch_sz = max(2, int(pages_per_batch))
         total_batches = (len(rendered) + batch_sz - 1) // batch_sz
 
@@ -487,7 +533,8 @@ class GeminiVerifier:
                 "6. No extra text in questions or options; everything matches the PDF.\n"
                 "7. Number of topics matches the PDF (no extra or missing topic).\n"
                 "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n"
-                "9. Option images stuck in stem: if a question has 4 option graphs/diagrams stuck inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []`, `\"optionImages\": [\"images/a.jpg\", \"images/b.jpg\", \"images/c.jpg\", \"images/d.jpg\"]` in the exact printed `(a),(b),(c),(d)` order, and `\"options\": [\"\", \"\", \"\", \"\"]`.\n\n"
+                "9. Option images stuck in stem: if a question has 4 option graphs/diagrams stuck inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []`, `\"optionImages\": [\"images/a.jpg\", \"images/b.jpg\", \"images/c.jpg\", \"images/d.jpg\"]` in the exact printed `(a),(b),(c),(d)` order (`top-left → top-right → bottom-left → bottom-right`), and `\"options\": [\"\", \"\", \"\", \"\"]`.\n"
+                "10. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, logo, border, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`.\n\n"
                 "Return STRICT JSON ONLY containing ONLY questions that need fixes:\n"
                 '{"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
                 '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '
@@ -509,7 +556,15 @@ class GeminiVerifier:
             if cnt > 0:
                 _merge_repairs_into_file(repairs_path, clean)
                 total_changes += cnt
+                change_log.extend(_summarize_patch(clean))
             for md in _sanitize_missing_diagrams(raw.get("missing_diagrams")):
                 all_missing_diags[int(md["q_num"])] = md
+            # Free processed page PNGs promptly for large 25-30+ page PDFs
+            for used_png in batch_imgs:
+                if used_png != rendered[-1]:
+                    try:
+                        used_png.unlink()
+                    except OSError:
+                        pass
 
-        return total_changes, [all_missing_diags[k] for k in sorted(all_missing_diags)]
+        return total_changes, [all_missing_diags[k] for k in sorted(all_missing_diags)], change_log

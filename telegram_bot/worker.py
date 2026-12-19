@@ -16,9 +16,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -32,8 +34,28 @@ if str(ROOT_DIR) not in sys.path:
 from ai_repair import _build_pdf_anchor_index, _merge_repairs_into_file, audit_and_repair_output, audit_quizzy_json, load_dotenv
 from convert_to_quizzy import DEFAULT_RULES, convert_mineru_dir, deep_merge_rules
 from render_quizzy_html import write_question_cafe_html
-from telegram_bot.gemini_verifier import GeminiVerifier
+from telegram_bot.gemini_verifier import GeminiVerifier, build_model_chain
 from telegram_bot.quota_tracker import QuotaTracker
+
+
+def derive_chapter_title_from_pdf(pdf_path: Path) -> str:
+    """Turn '09 - Biomolecules.pdf' or '03_Kinematics.pdf' into a clean chapter title."""
+    stem = pdf_path.stem.strip()
+    stem = re.sub(r"^\s*\d+\s*[-_–.]+\s*", "", stem)
+    stem = re.sub(r"[_]+", " ", stem)
+    stem = re.sub(r"\s+", " ", stem).strip(" -_–.")
+    return stem or pdf_path.stem
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    mins, secs = divmod(total, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs}h {mins}m {secs}s"
+    if mins > 0:
+        return f"{mins}m {secs}s"
+    return f"{secs}s"
 
 
 def _emit_status(status_file: Path | None, msg: str) -> None:
@@ -69,11 +91,15 @@ def process_single_pdf(
     quota_state_path: Path,
     status_file: Path | None = None,
     pages_per_batch: int = 4,
+    primary_model: str | None = None,
+    chapter_override: str | None = None,
 ) -> dict[str, Any]:
+    t_start = time.time()
     load_dotenv(ROOT_DIR / ".env")
     os.environ.setdefault("SKIP_RAPIDOCR", "1")
 
     pdf_path = pdf_path.resolve()
+    chapter_title = (chapter_override or "").strip() or derive_chapter_title_from_pdf(pdf_path)
     ocr_root = work_dir / "ocr"
     out_dir = work_dir / "quizzy"
     tmp_dir = work_dir / "tmp_pages"
@@ -118,6 +144,7 @@ def process_single_pdf(
         input_dir=ocr_dir,
         output_dir=out_dir,
         rules=rules,
+        chapter_override=chapter_title,
         pdf_path=pdf_path,
         repairs={},
         load_local_repairs=True,
@@ -129,6 +156,7 @@ def process_single_pdf(
         output_dir=out_dir,
         input_dir=ocr_dir,
         rules=rules,
+        chapter_override=chapter_title,
         pdf_path=pdf_path,
         converter_warnings=warnings,
         apply_ai=False,
@@ -138,11 +166,12 @@ def process_single_pdf(
     before_report = audit_res["before"]
 
     # Quota tracker
-    model_prefs = [
+    base_models = [
         m.strip()
         for m in (os.environ.get("GEMINI_MODELS") or "gemini-4-hydrogen,gemini-helium,gemini-3.8-flash").split(",")
         if m.strip()
     ]
+    model_prefs = build_model_chain(primary_model, base_models)
     quota = QuotaTracker(
         models=model_prefs,
         rpd_limit=int(os.environ.get("GEMINI_RPD_LIMIT", "20")),
@@ -155,6 +184,8 @@ def process_single_pdf(
     gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
     flaw_changes = 0
     deep_changes = 0
+    flaw_summary: list[str] = []
+    deep_summary: list[str] = []
     missing_diags_map: dict[int, dict[str, Any]] = {}
     ai_note = ""
 
@@ -167,7 +198,7 @@ def process_single_pdf(
             on_status=lambda m: _emit_status(status_file, m),
         )
         try:
-            flaw_changes, flaw_missing = verifier.run_flaw_and_tail_pass(
+            flaw_changes, flaw_missing, flaw_summary = verifier.run_flaw_and_tail_pass(
                 pdf_path=pdf_path,
                 quizzy_json=quizzy_json,
                 audit_report=before_report,
@@ -182,13 +213,14 @@ def process_single_pdf(
                     input_dir=ocr_dir,
                     output_dir=out_dir,
                     rules=rules,
+                    chapter_override=chapter_title,
                     pdf_path=pdf_path,
                     repairs={},
                     load_local_repairs=True,
                 )
 
             if mode == "deep":
-                deep_changes, deep_missing = verifier.run_deep_page_verification(
+                deep_changes, deep_missing, deep_summary = verifier.run_deep_page_verification(
                     pdf_path=pdf_path,
                     ocr_dir=ocr_dir,
                     quizzy_json=quizzy_json,
@@ -210,6 +242,7 @@ def process_single_pdf(
         input_dir=ocr_dir,
         output_dir=out_dir,
         rules=rules,
+        chapter_override=chapter_title,
         pdf_path=pdf_path,
         repairs={},
         load_local_repairs=True,
@@ -223,6 +256,7 @@ def process_single_pdf(
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
     missing_diagrams = [missing_diags_map[k] for k in sorted(missing_diags_map)]
+    elapsed_s = time.time() - t_start
 
     return {
         "ok": True,
@@ -230,6 +264,9 @@ def process_single_pdf(
         "chapter": quizzy_json.get("name"),
         "slug": slug,
         "mode": mode,
+        "primary_model": primary_model or "auto",
+        "elapsed_seconds": round(elapsed_s, 1),
+        "elapsed_text": _format_elapsed(elapsed_s),
         "total_questions": after_report["total_questions"],
         "topics": after_report["known_topics"],
         "before_issues": before_report["issue_count"],
@@ -237,6 +274,8 @@ def process_single_pdf(
         "after_issues_by_type": after_report["issues_by_type"],
         "flaw_changes": flaw_changes,
         "deep_changes": deep_changes,
+        "flaw_summary": flaw_summary,
+        "deep_summary": deep_summary,
         "missing_diagrams": missing_diagrams,
         "ai_note": ai_note,
         "html_path": str(html_path),
@@ -383,10 +422,12 @@ def recrop_missing_diagrams(
         rules = deep_merge_rules(rules, json.loads(rules_path.read_text(encoding="utf-8")))
 
     _emit_status(status_file, "📦 Rebuilding updated HTML and ZIP...")
+    chapter_title = derive_chapter_title_from_pdf(pdf_path)
     json_path, quizzy_json, final_warnings = convert_mineru_dir(
         input_dir=ocr_dir,
         output_dir=out_dir,
         rules=rules,
+        chapter_override=chapter_title,
         pdf_path=pdf_path,
         repairs={},
         load_local_repairs=True,
@@ -415,6 +456,8 @@ def main() -> int:
     parser.add_argument("--status-file", default=None, help="Optional live status text file.")
     parser.add_argument("--mode", default="deep", choices=["fast", "deep"], help="Verification mode.")
     parser.add_argument("--pages-per-batch", type=int, default=4, help="PDF pages per deep Gemini batch.")
+    parser.add_argument("--primary-model", default=None, help="Preferred Gemini model (falls back automatically).")
+    parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
     parser.add_argument("--recrop-meta", default=None, help="JSON file describing /recrop job targets.")
     args = parser.parse_args()
 
@@ -438,6 +481,8 @@ def main() -> int:
                 quota_state_path=Path(args.quota_state),
                 status_file=status_p,
                 pages_per_batch=args.pages_per_batch,
+                primary_model=args.primary_model,
+                chapter_override=args.chapter,
             )
     except Exception as exc:
         res = {"ok": False, "error": str(exc), "pdf_name": Path(args.pdf_path).name}
