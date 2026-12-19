@@ -201,6 +201,35 @@ window.getActiveQuestionText = getActiveQuestionText;
 window.getActiveExplanationText = getActiveExplanationText;
 window.getActiveOptions = getActiveOptions;
 window.getActiveQuestionImage = getActiveQuestionImage;
+function splitQuestionOptionTableHtml(renderedHtml, q) {
+    if (!renderedHtml || typeof renderedHtml !== 'string') {
+        return { stemHtml: renderedHtml || '', optTableHtml: '' };
+    }
+    const lower = renderedHtml.toLowerCase();
+    const lastOpen = lower.lastIndexOf('<table');
+    if (lastOpen === -1) {
+        return { stemHtml: renderedHtml, optTableHtml: '' };
+    }
+    const closeIdx = lower.indexOf('</table>', lastOpen);
+    if (closeIdx === -1) {
+        return { stemHtml: renderedHtml, optTableHtml: '' };
+    }
+    const afterClose = renderedHtml.slice(closeIdx + 8).replace(/<br\s*\/?>/gi, '').trim();
+    if (afterClose) {
+        return { stemHtml: renderedHtml, optTableHtml: '' };
+    }
+    const tableHtml = renderedHtml.slice(lastOpen, closeIdx + 8);
+    const opts = Array.isArray(q && q.options) ? q.options.map(o => String(o || '').trim().toUpperCase()) : [];
+    const isBlankABCD = opts.length === 4 && opts[0] === 'A' && opts[1] === 'B' && opts[2] === 'C' && opts[3] === 'D';
+    const hasOptionHeader = /<th\b[^>]*>\s*option\s*<\/th>/i.test(tableHtml) || /<td>\s*(?:<b>)?\s*\(a\)\s*(?:<\/b>)?\s*<\/td>/i.test(tableHtml);
+    if (!isBlankABCD && !hasOptionHeader) {
+        return { stemHtml: renderedHtml, optTableHtml: '' };
+    }
+    const stemHtml = renderedHtml.slice(0, lastOpen).replace(/(?:\s*<br\s*\/?>\s*)+$/i, '').trim();
+    return { stemHtml, optTableHtml: tableHtml };
+}
+window.splitQuestionOptionTableHtml = splitQuestionOptionTableHtml;
+
 window.getActiveQuestionImages = getActiveQuestionImages;
 window.getActiveExplanationImage = getActiveExplanationImage;
 window.getActiveExplanationImages = getActiveExplanationImages;
@@ -433,6 +462,10 @@ function buildQuestionCardInner(q, idx, total) {
     const qText = getActiveQuestionText(q);
     const qImages = getActiveQuestionImages(q);
     const hasHi = Boolean(q.translations && q.translations.hi);
+    const renderedQHtml = qText ? renderSmartQuestionText(q) : '';
+    const splitQ = (renderedQHtml && qImages.length > 0 && typeof splitQuestionOptionTableHtml === 'function')
+        ? splitQuestionOptionTableHtml(renderedQHtml, q)
+        : { stemHtml: renderedQHtml, optTableHtml: '' };
 
     const stemContent = `
         <div class="question-card-header">
@@ -457,7 +490,7 @@ function buildQuestionCardInner(q, idx, total) {
                 <div style="line-height:1.6; font-size:0.95rem;">${renderSmartQuestionText({question: q.passage, id: q.id})}</div>
             </div>
         ` : ''}
-        ${qText ? `<div class="question-text">${renderSmartQuestionText(q)}</div>` : ''}
+        ${splitQ.stemHtml ? `<div class="question-text">${splitQ.stemHtml}</div>` : ''}
         ${qImages.length > 1 ? `
             <div class="q-images-container" style="display:flex;flex-direction:column;gap:0.75rem;margin:0.75rem 0;">
                 ${qImages.map((img, i) => renderQuestionImageWrapHtml(img, `Question Diagram ${i + 1}`)).join('')}
@@ -465,6 +498,7 @@ function buildQuestionCardInner(q, idx, total) {
         ` : (qImages.length === 1 && q.type !== 'image_mcq' ? `
             ${renderQuestionImageWrapHtml(qImages[0], 'Question Diagram')}
         ` : '')}
+        ${splitQ.optTableHtml ? `<div class="question-text option-table-after-image">${splitQ.optTableHtml}</div>` : ''}
         ${q.matchLists ? buildMatchLists(q.matchLists) : ''}
     `;
 

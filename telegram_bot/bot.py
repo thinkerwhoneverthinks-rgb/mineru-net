@@ -270,6 +270,9 @@ async def cmd_recrop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 document=fz,
                 filename=zip_path.name,
                 caption=f"📦 {res['chapter']} — Updated ZIP after /recrop",
+                connect_timeout=30,
+                read_timeout=180,
+                write_timeout=180,
             )
         with html_path.open("rb") as fh:
             await context.bot.send_document(
@@ -277,6 +280,9 @@ async def cmd_recrop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 document=fh,
                 filename=html_path.name,
                 caption=f"🌐 {res['chapter']} — Updated Standalone HTML after /recrop",
+                connect_timeout=30,
+                read_timeout=180,
+                write_timeout=180,
             )
         details = "\n".join(f"  - {ln}" for ln in (res.get("attached_summary") or ["Done"]))
         await context.bot.send_message(
@@ -323,6 +329,41 @@ async def _safe_edit(app: Application, chat_id: int, msg_id: int, text: str) -> 
         await app.bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=text)
     except Exception:
         pass
+
+
+async def _send_doc_with_retry(
+    bot: Any,
+    chat_id: int,
+    file_path: Path,
+    caption: str,
+    attempts: int = 3,
+) -> bool:
+    for attempt in range(attempts):
+        try:
+            with file_path.open("rb") as fh:
+                await bot.send_document(
+                    chat_id=chat_id,
+                    document=fh,
+                    filename=file_path.name,
+                    caption=caption,
+                    connect_timeout=30,
+                    read_timeout=180,
+                    write_timeout=180,
+                )
+            return True
+        except Exception as exc:
+            if attempt + 1 < attempts:
+                await asyncio.sleep(4 * (attempt + 1))
+                continue
+            try:
+                await bot.send_message(
+                    chat_id=chat_id,
+                    text=f"⚠️ Failed to upload `{file_path.name}` after {attempts} attempts: {exc}",
+                )
+            except Exception:
+                pass
+            return False
+    return False
 
 
 async def _run_job(app: Application, job: PdfJob) -> None:
@@ -377,20 +418,18 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         html_path = Path(res["html_path"])
         await _safe_edit(app, job.chat_id, job.status_message_id, f"📤 Sending files for {job.file_name}...")
 
-        with zip_path.open("rb") as fz:
-            await app.bot.send_document(
-                chat_id=job.chat_id,
-                document=fz,
-                filename=zip_path.name,
-                caption=f"📦 {res['chapter']} — Full ZIP ({res['total_questions']} Qs)",
-            )
-        with html_path.open("rb") as fh:
-            await app.bot.send_document(
-                chat_id=job.chat_id,
-                document=fh,
-                filename=html_path.name,
-                caption=f"🌐 {res['chapter']} — Standalone HTML",
-            )
+        await _send_doc_with_retry(
+            app.bot,
+            job.chat_id,
+            zip_path,
+            f"📦 {res['chapter']} — Full ZIP ({res['total_questions']} Qs)",
+        )
+        await _send_doc_with_retry(
+            app.bot,
+            job.chat_id,
+            html_path,
+            f"🌐 {res['chapter']} — Standalone HTML",
+        )
 
         summary_lines = [
             f"✅ Done: {res['chapter']} ({res['total_questions']} Qs, mode={res['mode'].upper()})",
@@ -450,7 +489,15 @@ async def build_and_run() -> None:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN in environment or .env")
 
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    app = Application.builder().token(token).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(30)
+        .read_timeout(120)
+        .write_timeout(120)
+        .pool_timeout(30)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("mode", cmd_mode))

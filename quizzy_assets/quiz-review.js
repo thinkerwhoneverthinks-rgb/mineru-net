@@ -298,6 +298,11 @@ function renderReview() {
             `;
         }
 
+        const renderedReviewQ = qText ? (typeof renderSmartQuestionText === 'function' ? renderSmartQuestionText(q) : (typeof safeHtml === 'function' ? safeHtml(qText) : escapeHtml(qText))) : '';
+        const splitReviewQ = (renderedReviewQ && qImages.length > 0 && typeof splitQuestionOptionTableHtml === 'function')
+            ? splitQuestionOptionTableHtml(renderedReviewQ, q)
+            : { stemHtml: renderedReviewQ, optTableHtml: '' };
+
         html += `
             <div class="review-question-card ${cardClass}">
                 <div class="question-card-header">
@@ -317,9 +322,10 @@ function renderReview() {
                         <div class="review-status-badge ${status}">${statusText}</div>
                     </div>
                 </div>
-                ${qText ? `<div class="question-text">${typeof renderSmartQuestionText === 'function' ? renderSmartQuestionText(q) : (typeof safeHtml === 'function' ? safeHtml(qText) : escapeHtml(qText))}</div>` : ''}
+                ${splitReviewQ.stemHtml ? `<div class="question-text">${splitReviewQ.stemHtml}</div>` : ''}
                 ${q.matchLists && typeof buildMatchLists === 'function' ? buildMatchLists(q.matchLists) : ''}
                 ${imageHTML}
+                ${splitReviewQ.optTableHtml ? `<div class="question-text option-table-after-image">${splitReviewQ.optTableHtml}</div>` : ''}
                 ${answerHTML}
                 ${explanationHTML}
             </div>

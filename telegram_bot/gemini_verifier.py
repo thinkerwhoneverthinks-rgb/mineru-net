@@ -249,8 +249,19 @@ class GeminiVerifier:
                 opts = _clean_ai_options(v["options"])
                 if opts is not None:
                     entry["options"] = opts
-                    # Keep blank A/B/C/D options clean if table is in stem
+                    # Clear optionImages only if replacement is text options and no optionImages provided
+                    if "optionImages" not in v:
+                        entry["optionImages"] = None
+            if "stem_images" in v and isinstance(v["stem_images"], list):
+                entry["stem_images"] = [str(x).strip() for x in v["stem_images"] if str(x).strip()]
+            if "optionImages" in v:
+                opt_im = v["optionImages"]
+                if opt_im is None:
                     entry["optionImages"] = None
+                elif isinstance(opt_im, list) and len(opt_im) == 4 and all(str(x).strip() for x in opt_im):
+                    entry["optionImages"] = [str(x).strip() for x in opt_im]
+                    if "options" not in entry:
+                        entry["options"] = ["", "", "", ""]
             if "topic" in v and str(v["topic"]).strip():
                 entry["topic"] = str(v["topic"]).strip()
             if "exam_name" in v:
@@ -348,7 +359,9 @@ class GeminiVerifier:
                 "options": q["options"],
                 "correct": q["correct"],
                 "has_stem_image": bool(q.get("image_url") or q.get("images")),
+                "stem_images": ([q["image_url"]] if q.get("image_url") else []) + list(q.get("images") or []),
                 "has_option_images": bool(q.get("optionImages")),
+                "option_images": list(q.get("optionImages") or []),
             }
             for q in all_qs[-2:]
         ]
@@ -447,7 +460,9 @@ class GeminiVerifier:
                     "options": q["options"],
                     "correct": q["correct"],
                     "has_stem_image": bool(q.get("image_url") or q.get("images")),
+                    "stem_images": ([q["image_url"]] if q.get("image_url") else []) + list(q.get("images") or []),
                     "has_option_images": bool(q.get("optionImages")),
+                    "option_images": list(q.get("optionImages") or []),
                 }
                 for q in all_qs
                 if (start_p <= q_to_page.get(int(q["originalNumber"]), start_p) < end_p)
@@ -471,7 +486,8 @@ class GeminiVerifier:
                 "5. " + ("Verify `correct` (0..3) for EVERY question in the chapter against the printed `ANSWER KEY` on the last page!" if include_ak else "Do not alter `correct` unless clearly wrong from the visible page.") + "\n"
                 "6. No extra text in questions or options; everything matches the PDF.\n"
                 "7. Number of topics matches the PDF (no extra or missing topic).\n"
-                "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n\n"
+                "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n"
+                "9. Option images stuck in stem: if a question has 4 option graphs/diagrams stuck inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []`, `\"optionImages\": [\"images/a.jpg\", \"images/b.jpg\", \"images/c.jpg\", \"images/d.jpg\"]` in the exact printed `(a),(b),(c),(d)` order, and `\"options\": [\"\", \"\", \"\", \"\"]`.\n\n"
                 "Return STRICT JSON ONLY containing ONLY questions that need fixes:\n"
                 '{"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
                 '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '

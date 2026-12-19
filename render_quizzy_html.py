@@ -196,6 +196,7 @@ def build_question_cafe_html(
         .question-text table.data-table th {{ white-space: nowrap; text-align: left; padding: 0.65rem 0.9rem; }}
         .question-text table.data-table td {{ width: auto !important; padding: 0.6rem 0.9rem; vertical-align: middle; }}
         .question-text table.data-table td.td-label {{ width: auto !important; min-width: 2.5rem !important; text-align: center; }}
+        .option-table-after-image {{ margin-top: 0.75rem; }}
         .standalone-pill-btn {{
             background: var(--bg-card);
             border: 1px solid var(--border);
