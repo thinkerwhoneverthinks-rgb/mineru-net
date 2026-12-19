@@ -34,6 +34,7 @@ if str(ROOT_DIR) not in sys.path:
 from ai_repair import _build_pdf_anchor_index, _merge_repairs_into_file, audit_and_repair_output, audit_quizzy_json, load_dotenv
 from convert_to_quizzy import DEFAULT_RULES, convert_mineru_dir, deep_merge_rules
 from render_quizzy_html import write_question_cafe_html
+from telegram_bot.allen_crop_adapter import apply_allen_full_crops, cropper_label
 from telegram_bot.gemini_verifier import GeminiVerifier, build_model_chain
 from telegram_bot.quota_tracker import QuotaTracker
 
@@ -93,6 +94,7 @@ def process_single_pdf(
     pages_per_batch: int = 4,
     primary_model: str | None = None,
     chapter_override: str | None = None,
+    cropper_key: str = "none",
 ) -> dict[str, Any]:
     t_start = time.time()
     load_dotenv(ROOT_DIR / ".env")
@@ -165,6 +167,31 @@ def process_single_pdf(
     )
     before_report = audit_res["before"]
 
+    # Optional Allen full-crop pass (BEFORE Gemini so Gemini skips re-fixing cropped options!)
+    crop_cache_dir: Path | None = None
+    full_crop_summary: list[str] = []
+    if cropper_key in ("old_allen", "new_allen"):
+        _emit_status(status_file, f"✂️ Checking multi-image / image-table questions ({cropper_label(cropper_key)})...")
+        fc_cnt, fc_sum, crop_cache_dir = apply_allen_full_crops(
+            pdf_path=pdf_path,
+            cropper_key=cropper_key,
+            quizzy_json=quizzy_json,
+            out_dir=out_dir,
+            repairs_path=repairs_path,
+        )
+        if fc_sum:
+            full_crop_summary.extend(fc_sum)
+        if fc_cnt > 0:
+            json_path, quizzy_json, warnings = convert_mineru_dir(
+                input_dir=ocr_dir,
+                output_dir=out_dir,
+                rules=rules,
+                chapter_override=chapter_title,
+                pdf_path=pdf_path,
+                repairs={},
+                load_local_repairs=True,
+            )
+
     # Quota tracker
     base_models = [
         m.strip()
@@ -187,6 +214,7 @@ def process_single_pdf(
     flaw_summary: list[str] = []
     deep_summary: list[str] = []
     missing_diags_map: dict[int, dict[str, Any]] = {}
+    gemini_full_crops: set[int] = set()
     ai_note = ""
 
     if gemini_key:
@@ -198,7 +226,7 @@ def process_single_pdf(
             on_status=lambda m: _emit_status(status_file, m),
         )
         try:
-            flaw_changes, flaw_missing, flaw_summary = verifier.run_flaw_and_tail_pass(
+            flaw_changes, flaw_missing, flaw_summary, fc_flaw = verifier.run_flaw_and_tail_pass(
                 pdf_path=pdf_path,
                 quizzy_json=quizzy_json,
                 audit_report=before_report,
@@ -207,6 +235,7 @@ def process_single_pdf(
                 tmp_dir=tmp_dir,
                 ocr_dir=ocr_dir,
             )
+            gemini_full_crops.update(fc_flaw)
             for md in flaw_missing:
                 missing_diags_map[int(md["q_num"])] = md
             if flaw_changes > 0:
@@ -221,7 +250,7 @@ def process_single_pdf(
                 )
 
             if mode == "deep":
-                deep_changes, deep_missing, deep_summary = verifier.run_deep_page_verification(
+                deep_changes, deep_missing, deep_summary, fc_deep = verifier.run_deep_page_verification(
                     pdf_path=pdf_path,
                     ocr_dir=ocr_dir,
                     quizzy_json=quizzy_json,
@@ -230,6 +259,7 @@ def process_single_pdf(
                     pages_per_batch=pages_per_batch,
                     solution_pages_per_batch=int(os.environ.get("SOLUTION_PAGES_PER_BATCH", "6")),
                 )
+                gemini_full_crops.update(fc_deep)
                 for md in deep_missing:
                     missing_diags_map[int(md["q_num"])] = md
         except Exception as exc:
@@ -237,6 +267,23 @@ def process_single_pdf(
             _emit_status(status_file, f"⚠️ {ai_note}")
     else:
         ai_note = "GEMINI_API_KEY not set; returned MinerU + deterministic output."
+
+    # Second targeted full-crop pass if Gemini flagged any additional `use_full_crop` questions
+    if cropper_key in ("old_allen", "new_allen") and gemini_full_crops:
+        fc_cnt2, fc_sum2, crop_cache_dir = apply_allen_full_crops(
+            pdf_path=pdf_path,
+            cropper_key=cropper_key,
+            quizzy_json=quizzy_json,
+            out_dir=out_dir,
+            repairs_path=repairs_path,
+            force_qnums=gemini_full_crops,
+            cached_crop_dir=crop_cache_dir,
+        )
+        if fc_sum2:
+            full_crop_summary.extend(s for s in fc_sum2 if s not in full_crop_summary)
+
+    if crop_cache_dir is not None:
+        shutil.rmtree(crop_cache_dir, ignore_errors=True)
 
     # Final convert + HTML + ZIP
     _emit_status(status_file, "📦 Building final QUIZZY JSON, standalone HTML, and ZIP...")
@@ -290,6 +337,8 @@ def process_single_pdf(
         "deep_changes": deep_changes,
         "flaw_summary": flaw_summary,
         "deep_summary": deep_summary,
+        "cropper": cropper_key,
+        "full_crop_summary": full_crop_summary,
         "missing_diagrams": missing_diagrams,
         "ai_note": ai_note,
         "html_path": str(html_path),
@@ -472,6 +521,7 @@ def main() -> int:
     parser.add_argument("--pages-per-batch", type=int, default=4, help="PDF pages per deep Gemini batch.")
     parser.add_argument("--primary-model", default=None, help="Preferred Gemini model (falls back automatically).")
     parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
+    parser.add_argument("--cropper", default="none", choices=["none", "old_allen", "new_allen"], help="Optional Allen full-cropper for multi-image Qs.")
     parser.add_argument("--recrop-meta", default=None, help="JSON file describing /recrop job targets.")
     args = parser.parse_args()
 
@@ -497,6 +547,7 @@ def main() -> int:
                 pages_per_batch=args.pages_per_batch,
                 primary_model=args.primary_model,
                 chapter_override=args.chapter,
+                cropper_key=args.cropper,
             )
     except Exception as exc:
         res = {"ok": False, "error": str(exc), "pdf_name": Path(args.pdf_path).name}

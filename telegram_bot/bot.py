@@ -39,6 +39,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ai_repair import load_dotenv
+from telegram_bot.allen_crop_adapter import SELECTABLE_CROPPERS, cropper_label, parse_cropper_from_text
 from telegram_bot.gemini_verifier import SELECTABLE_MODELS, build_model_chain
 from telegram_bot.quota_tracker import QuotaTracker
 
@@ -91,6 +92,7 @@ class PdfJob:
     file_name: str
     mode: str
     primary_model: str
+    cropper: str
     status_message_id: int
 
 
@@ -101,6 +103,7 @@ class BotState:
         self.active_name: str | None = None
         self.user_modes: dict[int, str] = {}
         self.user_models: dict[int, str] = {}
+        self.user_croppers: dict[int, str] = {}
         self.default_mode: str = os.environ.get("DEFAULT_MODE", "deep").strip().lower()
         if self.default_mode not in ("fast", "deep"):
             self.default_mode = "deep"
@@ -110,6 +113,9 @@ class BotState:
 
     def get_model(self, chat_id: int) -> str:
         return self.user_models.get(chat_id, "auto")
+
+    def get_cropper(self, chat_id: int) -> str:
+        return self.user_croppers.get(chat_id, "none")
 
 
 def _model_label(model_key: str) -> str:
@@ -139,6 +145,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     mode = STATE.get_mode(update.effective_chat.id)
     chosen_model = STATE.get_model(update.effective_chat.id)
+    chosen_cropper = STATE.get_cropper(update.effective_chat.id)
     text = (
         "👋 *MinerU + Gemini QUIZZY Bot*\n\n"
         "Send 1 or more PDF chapters. I will process them **one by one** and return:\n"
@@ -147,9 +154,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "3. Live Gemini RPM / TPM / RPD usage report + patch log\n\n"
         f"Current mode: *{mode.upper()}*\n"
         f"Selected model: *{_model_label(chosen_model)}*\n"
+        f"Allen full-cropper: *{cropper_label(chosen_cropper)}*\n"
         f"Fallback chain: `{' → '.join(build_model_chain(chosen_model, MODELS_LIST))}`\n\n"
         "Commands:\n"
         "• `/model` — Pick primary Gemini model (tap buttons)\n"
+        "• `/crop` — Pick Allen full-cropper (`Off`, `Old Allen`, `New Allen`) or write `old allen` / `new allen` in the PDF caption!\n"
         "• `/mode deep` — Full 3-step (MinerU + Flaws + Page-by-Page Check)\n"
         "• `/mode fast` — MinerU + Flaws & Tail Boundary only\n"
         "• `/recrop` — Re-send missing-diagram page(s) to MinerU & update HTML/ZIP\n"
@@ -158,6 +167,52 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "• `/help` — Show all commands"
     )
     await update.message.reply_text(text, parse_mode="Markdown")
+
+
+async def cmd_crop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    chat_id = update.effective_chat.id
+    if context.args:
+        parsed = parse_cropper_from_text(" ".join(context.args))
+        if parsed is not None:
+            STATE.user_croppers[chat_id] = parsed
+            await update.message.reply_text(
+                f"✅ Allen full-cropper set to *{cropper_label(parsed)}*.",
+                parse_mode="Markdown",
+            )
+            return
+    cur = STATE.get_cropper(chat_id)
+    rows = [
+        [InlineKeyboardButton(f"{'✅ ' if k == cur else ''}{label}", callback_data=f"crop:{k}")]
+        for k, label in SELECTABLE_CROPPERS
+    ]
+    await update.message.reply_text(
+        "Choose Allen full-cropper for questions with `>1` image or image-tables\n"
+        "(plain HTML tables stay text!):\n"
+        f"Current: *{cropper_label(cur)}*\n"
+        "_Tip: you can also write `old allen` or `new allen` in a PDF's caption._",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def handle_crop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    if not _is_authorized(update):
+        await query.answer("Unauthorized", show_alert=True)
+        return
+    await query.answer()
+    choice = query.data.split(":", 1)[1].strip()
+    if choice not in {k for k, _ in SELECTABLE_CROPPERS}:
+        return
+    STATE.user_croppers[update.effective_chat.id] = choice
+    await query.edit_message_text(
+        f"✅ Allen full-cropper set to *{cropper_label(choice)}*",
+        parse_mode="Markdown",
+    )
 
 
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -374,11 +429,14 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     chat_id = update.effective_chat.id
     mode = STATE.get_mode(chat_id)
     primary_model = STATE.get_model(chat_id)
+    caption_crop = parse_cropper_from_text(update.message.caption)
+    chosen_cropper = caption_crop if caption_crop is not None else STATE.get_cropper(chat_id)
     job_id = uuid.uuid4().hex[:10]
     pos = len(STATE.pending_names) + (1 if STATE.active_name else 0) + 1
 
     status_msg = await update.message.reply_text(
-        f"📥 Queued #{pos}: `{doc.file_name}` (mode: *{mode.upper()}*, model: *{_model_label(primary_model)}*)",
+        f"📥 Queued #{pos}: `{doc.file_name}`\n"
+        f"mode: *{mode.upper()}* | model: *{_model_label(primary_model)}* | crop: *{cropper_label(chosen_cropper)}*",
         parse_mode="Markdown",
     )
     job = PdfJob(
@@ -388,6 +446,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         file_name=doc.file_name,
         mode=mode,
         primary_model=primary_model,
+        cropper=chosen_cropper,
         status_message_id=status_msg.message_id,
     )
     STATE.pending_names.append(doc.file_name)
@@ -466,6 +525,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             job.mode,
             "--primary-model",
             job.primary_model,
+            "--cropper",
+            job.cropper,
             "--pages-per-batch",
             str(os.environ.get("DEEP_PAGES_PER_BATCH", "4")),
         ]
@@ -521,6 +582,9 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         if deep_sum:
             preview = ", ".join(deep_sum[:25]) + (" ..." if len(deep_sum) > 25 else "")
             summary_lines.append(f"  - Deep-check: {preview}")
+        fc_sum = res.get("full_crop_summary") or []
+        if fc_sum:
+            summary_lines.append(f"• Allen full-crops ({cropper_label(res.get('cropper', job.cropper))}): {', '.join(fc_sum[:25])}")
         summary_lines.append(res["quota_text"])
         missing_diags = res.get("missing_diagrams") or []
         if missing_diags:
@@ -587,11 +651,13 @@ async def build_and_run() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("mode", cmd_mode))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("recrop", cmd_recrop))
     app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
+    app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
 
     await app.initialize()
@@ -599,6 +665,7 @@ async def build_and_run() -> None:
         [
             BotCommand("start", "Intro, current mode & model chain"),
             BotCommand("model", "Choose Gemini model (tap buttons)"),
+            BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
             BotCommand("mode", "Switch mode: /mode deep or /mode fast"),
             BotCommand("recrop", "Re-send missing-diagram page(s) to MinerU"),
             BotCommand("quota", "Show today's per-model Gemini RPM/TPM/RPD"),

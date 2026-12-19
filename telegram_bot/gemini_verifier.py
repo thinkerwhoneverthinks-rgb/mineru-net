@@ -368,6 +368,8 @@ class GeminiVerifier:
                 entry["explanation"] = _clean_ai_text(v["explanation"])
             if "explanation_images" in v and isinstance(v["explanation_images"], list):
                 entry["explanation_images"] = [str(x).strip() for x in v["explanation_images"] if str(x).strip()]
+            if v.get("use_full_crop") is True:
+                entry["_use_full_crop"] = True
             if entry:
                 clean_patch_qs[str(qn)] = entry
 
@@ -415,11 +417,19 @@ class GeminiVerifier:
             if ci is not None:
                 clean_ak[str(qn)] = ci
 
+        full_crop_qnums: list[int] = []
+        for k, v in list(clean_patch_qs.items()):
+            if v.pop("_use_full_crop", False):
+                full_crop_qnums.append(int(k))
+                if not v:
+                    clean_patch_qs.pop(k, None)
+
         return {
             "patch_questions": clean_patch_qs,
             "insert_questions": clean_inserts,
             "delete_questions": sorted(clean_deletes),
             "answer_key_patches": clean_ak,
+            "full_crop_qnums": sorted(set(full_crop_qnums)),
         }
 
     def run_flaw_and_tail_pass(
@@ -431,7 +441,7 @@ class GeminiVerifier:
         repairs_path: Path,
         tmp_dir: Path,
         ocr_dir: Path | None = None,
-    ) -> tuple[int, list[dict[str, Any]], list[str]]:
+    ) -> tuple[int, list[dict[str, Any]], list[str], set[int]]:
         """Step 2: Fix _audit/ flaws + verify topics + verify last question page & ANSWER KEY page."""
         tmp_dir.mkdir(parents=True, exist_ok=True)
         doc = fitz.open(pdf_path)
@@ -510,7 +520,7 @@ class GeminiVerifier:
         if count > 0:
             _merge_repairs_into_file(repairs_path, clean)
         missing_diags = _sanitize_missing_diagrams(raw.get("missing_diagrams"))
-        return count, missing_diags, _summarize_patch(clean)
+        return count, missing_diags, _summarize_patch(clean), set(clean.get("full_crop_qnums") or [])
 
     def run_deep_page_verification(
         self,
@@ -521,7 +531,7 @@ class GeminiVerifier:
         tmp_dir: Path,
         pages_per_batch: int = 4,
         solution_pages_per_batch: int = 6,
-    ) -> tuple[int, list[dict[str, Any]], list[str]]:
+    ) -> tuple[int, list[dict[str, Any]], list[str], set[int]]:
         """Step 3: Word-for-word check of Questions (4 pages/batch) + Solutions (6 pages/batch if present)."""
         pages_dir = tmp_dir / "full_pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
@@ -564,6 +574,7 @@ class GeminiVerifier:
         total_changes = 0
         all_missing_diags: dict[int, dict[str, Any]] = {}
         change_log: list[str] = []
+        full_crop_requested: set[int] = set()
 
         # --- Pass 3A: Question pages (4 pages/batch up through ANSWER KEY) ---
         q_pages = rendered[:q_section_end]
@@ -578,6 +589,7 @@ class GeminiVerifier:
                 {
                     "q_num": q["originalNumber"],
                     "topic": q["topic"],
+                    "is_full_crop": q.get("type") == "image_mcq",
                     "question": q["question"],
                     "options": q["options"],
                     "correct": q["correct"],
@@ -610,7 +622,8 @@ class GeminiVerifier:
                 "7. Number of topics matches the PDF (no extra or missing topic).\n"
                 "8. Missing diagrams: if ANY question on these PDF pages has a figure/diagram/graph/flow-chart that is NOT present (`has_stem_image: false` and `has_option_images: false`), list it in `missing_diagrams` with its exact 1-based PDF `page` (between " + f"{start_p + 1} and {end_p}" + "), `q_num`, and short `description`.\n"
                 "9. Option images stuck in stem (incl. mixed text + image options): if a question has option graphs/diagrams inside `stem_images` (and `option_images` is empty), patch it with `\"stem_images\": []` and `\"optionImages\"` of length 4 in exact printed `(a)-(d)`/`(1)-(4)` order (use `null` for text-only options like `(4) 1 & 3 both`), keeping any printed option text inside `\"options\"` (or `[\"\",\"\",\"\",\"\"]` if pure images). QUIZZY renders BOTH text and image together inside each option.\n"
-                "10. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, logo, border, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`. Do NOT drop real question/option graphs.\n\n"
+                "10. Noise/wrong images: if a non-diagram graphic (`PROGRESS CHECK`, `Check your score`, logo, border, or unrelated neighbor diagram) is attached to a text-only question, patch it with `\"stem_images\": []`. Do NOT drop real question/option graphs.\n"
+                "11. Full-crop cards (`is_full_crop: true`): DO NOT rewrite `question` or `options` — only check `correct`, `topic`, and `explanation`. If a non-full-crop question has a table containing images or >1 tricky diagram/graph that should be a single full cropped card, set `\"use_full_crop\": true` inside `patch_questions[q_num]`.\n\n"
                 "Return STRICT JSON ONLY containing ONLY questions that need fixes:\n"
                 '{"patch_questions": {"<q_num>": {"question": "...", "options": ["...","...","...","..."], "topic": "...", "correct": 0}}, '
                 '"insert_questions": [], "delete_questions": [], "answer_key_patches": {"<q_num>": 0}, '
@@ -633,6 +646,7 @@ class GeminiVerifier:
                 _merge_repairs_into_file(repairs_path, clean)
                 total_changes += cnt
                 change_log.extend(_summarize_patch(clean))
+            full_crop_requested.update(clean.get("full_crop_qnums") or [])
             for md in _sanitize_missing_diagrams(raw.get("missing_diagrams")):
                 all_missing_diags[int(md["q_num"])] = md
             for used_png in batch_imgs:
@@ -692,4 +706,4 @@ class GeminiVerifier:
                     except OSError:
                         pass
 
-        return total_changes, [all_missing_diags[k] for k in sorted(all_missing_diags)], change_log
+        return total_changes, [all_missing_diags[k] for k in sorted(all_missing_diags)], change_log, full_crop_requested
