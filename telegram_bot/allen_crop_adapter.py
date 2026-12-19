@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ai_repair import _merge_repairs_into_file
+from telegram_bot.constants import SELECTABLE_CROPPERS, cropper_label, parse_cropper_from_text
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -24,34 +25,8 @@ CROPPER_SCRIPTS = {
     "old_allen": CROPPERS_DIR / "allen_old.py",
     "new_allen": CROPPERS_DIR / "allen_new.py",
 }
-SELECTABLE_CROPPERS: list[tuple[str, str]] = [
-    ("none", "Off (MinerU + Gemini only)"),
-    ("old_allen", "Old Allen Cropper"),
-    ("new_allen", "New Allen Cropper"),
-]
 TABLE_WITH_IMG_RE = re.compile(r"<table\b[^>]*>.*?<img\b.*?</table>", re.IGNORECASE | re.DOTALL)
 Q_WEBP_RE = re.compile(r"^q(\d+)\.webp$", re.IGNORECASE)
-
-
-def parse_cropper_from_text(text: str | None) -> str | None:
-    """Detect 'old allen' or 'new allen' from a PDF caption or command text."""
-    low = (text or "").strip().lower()
-    if not low:
-        return None
-    if "old allen" in low or "old_allen" in low or "allen old" in low or "oldallen" in low:
-        return "old_allen"
-    if "new allen" in low or "new_allen" in low or "allen new" in low or "newallen" in low:
-        return "new_allen"
-    if low in ("off", "none", "no crop", "nocrop"):
-        return "none"
-    return None
-
-
-def cropper_label(key: str) -> str:
-    for k, label in SELECTABLE_CROPPERS:
-        if k == key:
-            return label
-    return key
 
 
 def question_needs_full_crop(q: dict[str, Any]) -> bool:

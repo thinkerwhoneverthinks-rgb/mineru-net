@@ -32,42 +32,17 @@ from ai_repair import (
     _strip_json_fences,
 )
 from convert_to_quizzy import DEFAULT_RULES
+from telegram_bot.constants import (
+    DEFAULT_MODEL_PREFERENCES,
+    SELECTABLE_MODELS,
+    build_model_chain,
+    norm_model_name as _norm_name,
+)
 from telegram_bot.quota_tracker import QuotaTracker
 
-
-DEFAULT_MODEL_PREFERENCES = [
-    "gemini-4-hydrogen",
-    "gemini-helium",
-    "gemini-3.8-flash",
-]
-SELECTABLE_MODELS: list[tuple[str, str]] = [
-    ("auto", "Auto (Hydrogen → Helium → 3.8 Flash)"),
-    ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-    ("gemini-helium", "Gemini Helium"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-    ("gemini-3.6-flash", "Gemini 3.6 Flash"),
-    ("gemini-3-flash", "Gemini 3 Flash"),
-]
-
-
-def build_model_chain(primary: str | None, default_chain: list[str] | None = None) -> list[str]:
-    """Put manually chosen model first, keeping top models after it for auto-fallback."""
-    base = list(default_chain or DEFAULT_MODEL_PREFERENCES)
-    pref = (primary or "").strip()
-    if not pref or pref.lower() == "auto":
-        return base
-    chain = [pref]
-    for m in base:
-        if _norm_name(m) != _norm_name(pref):
-            chain.append(m)
-    return chain
 DAILY_QUOTA_HINTS = ("perday", "per day", "rpd", "daily quota", "requests per day", "generate_content_free_tier_requests")
 RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", re.IGNORECASE)
 RETRY_IN_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
-
-
-def _norm_name(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
 
 def _parse_model_preferences(raw: str | None) -> list[str]:

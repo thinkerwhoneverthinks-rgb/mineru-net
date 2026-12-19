@@ -14,6 +14,7 @@ and `.html` files plus exact question counts, topics, issues before/after, and q
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import re
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import time
+import traceback
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -34,9 +36,44 @@ if str(ROOT_DIR) not in sys.path:
 from ai_repair import _build_pdf_anchor_index, _merge_repairs_into_file, audit_and_repair_output, audit_quizzy_json, load_dotenv
 from convert_to_quizzy import DEFAULT_RULES, convert_mineru_dir, deep_merge_rules
 from render_quizzy_html import write_question_cafe_html
-from telegram_bot.allen_crop_adapter import apply_allen_full_crops, cropper_label
-from telegram_bot.gemini_verifier import GeminiVerifier, build_model_chain
+from telegram_bot.allen_crop_adapter import apply_allen_full_crops
+from telegram_bot.constants import build_model_chain, cropper_label
+from telegram_bot.gemini_verifier import GeminiVerifier
 from telegram_bot.quota_tracker import QuotaTracker
+
+
+def _log_mem(label: str) -> None:
+    """Log current and peak RSS (MB) on Linux so Render Logs pinpoint any RAM spike."""
+    parts: list[str] = []
+    try:
+        proc_status = Path("/proc/self/status")
+        if proc_status.is_file():
+            for ln in proc_status.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("VmRSS:"):
+                    kb = int(ln.split()[1])
+                    parts.append(f"rss={kb / 1024:.1f}MB")
+                    break
+    except Exception:
+        pass
+    try:
+        import resource
+
+        ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_mb = ru / (1024 * 1024) if sys.platform == "darwin" else ru / 1024
+        parts.append(f"peak={peak_mb:.1f}MB")
+    except Exception:
+        pass
+    if parts:
+        print(f"[MEM] {label}: {' '.join(parts)}", flush=True)
+
+
+def _release_mem(label: str) -> None:
+    gc.collect()
+    try:
+        fitz.TOOLS.store_shrink(100)
+    except Exception:
+        pass
+    _log_mem(label)
 
 
 def derive_chapter_title_from_pdf(pdf_path: Path) -> str:
@@ -136,7 +173,8 @@ def process_single_pdf(
         raise FileNotFoundError(f"Missing *_content_list.json in {ocr_dir}")
 
     # Step 2: Deterministic convert + audit bundle
-    _emit_status(status_file, f"⚙️ Converting `{pdf_path.name}` and building audit bundle...")
+    _log_mem("after_mineru")
+    _emit_status(status_file, f"⚙️ Step 2a/3: Converting `{pdf_path.name}` to QUIZZY JSON...")
     rules = dict(DEFAULT_RULES)
     rules_path = ROOT_DIR / "rules.json"
     if rules_path.is_file():
@@ -153,7 +191,9 @@ def process_single_pdf(
     )
     slug = json_path.stem
     repairs_path = out_dir / f"{slug}.repairs.json"
+    _release_mem("after_convert")
 
+    _emit_status(status_file, f"🔎 Step 2b/3: Auditing & cropping flagged strips for `{pdf_path.name}`...")
     audit_res = audit_and_repair_output(
         output_dir=out_dir,
         input_dir=ocr_dir,
@@ -164,8 +204,11 @@ def process_single_pdf(
         apply_ai=False,
         include_tail_always=True,
         generate_html=False,
+        crop_dpi=int(os.environ.get("AUDIT_CROP_DPI", "120")),
+        max_crops=int(os.environ.get("AUDIT_MAX_CROPS", "30")),
     )
     before_report = audit_res["before"]
+    _release_mem("after_audit_crops")
 
     # Optional Allen full-crop pass (BEFORE Gemini so Gemini skips re-fixing cropped options!)
     crop_cache_dir: Path | None = None
@@ -191,6 +234,7 @@ def process_single_pdf(
                 repairs={},
                 load_local_repairs=True,
             )
+        _release_mem("after_allen_crop")
 
     # Quota tracker
     base_models = [
@@ -218,6 +262,7 @@ def process_single_pdf(
     ai_note = ""
 
     if gemini_key:
+        _emit_status(status_file, f"🤖 Step 2c/3: Connecting to Gemini ({model_prefs[0]})...")
         verifier = GeminiVerifier(
             api_key=gemini_key,
             quota_tracker=quota,
@@ -248,6 +293,7 @@ def process_single_pdf(
                     repairs={},
                     load_local_repairs=True,
                 )
+            _release_mem("after_gemini_flaw")
 
             if mode == "deep":
                 deep_changes, deep_missing, deep_summary, fc_deep = verifier.run_deep_page_verification(
@@ -262,6 +308,7 @@ def process_single_pdf(
                 gemini_full_crops.update(fc_deep)
                 for md in deep_missing:
                     missing_diags_map[int(md["q_num"])] = md
+                _release_mem("after_gemini_deep")
         except Exception as exc:
             ai_note = f"Gemini stopped early: {exc}"
             _emit_status(status_file, f"⚠️ {ai_note}")
@@ -300,6 +347,7 @@ def process_single_pdf(
     write_question_cafe_html(quizzy_json, html_path, asset_base_dir=out_dir, embed_images=True)
     after_report = audit_quizzy_json(quizzy_json, converter_warnings=final_warnings, include_tail_always=False)
     zip_path = _build_zip_bundle(out_dir, slug)
+    _release_mem("after_final_bundle")
 
     # Free temporary rendered pages immediately
     shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -550,6 +598,7 @@ def main() -> int:
                 cropper_key=args.cropper,
             )
     except Exception as exc:
+        traceback.print_exc()
         res = {"ok": False, "error": str(exc), "pdf_name": Path(args.pdf_path).name}
         Path(args.result_json).write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         return 1

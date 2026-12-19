@@ -761,8 +761,9 @@ def crop_audit_bundles(
     pdf_path: Path | None = None,
     rules: dict[str, Any] | None = None,
     dpi: int = 180,
+    max_crops: int | None = None,
 ) -> dict[str, Any]:
-    """Render tight PNG crops + contact sheets for every audited issue."""
+    """Render tight PNG crops + contact sheets for audited issues without holding all images in RAM."""
     audit_dir.mkdir(parents=True, exist_ok=True)
     # Clean previous crop PNGs so stale bundles don't accumulate
     for old_png in audit_dir.glob("*.png"):
@@ -793,11 +794,32 @@ def crop_audit_bundles(
 
     blocks = json.loads(cl_files[0].read_text(encoding="utf-8"))
     anchors = _build_pdf_anchor_index(blocks, rules or DEFAULT_RULES)
+    del blocks
+
+    # Prioritize structural/tail/option issues first if max_crops is set so a huge gap can't OOM 512 MB hosts
+    target_issues = list(issues)
+    if max_crops is not None and max_crops > 0 and len(target_issues) > max_crops:
+        def _crop_priority(it: dict[str, Any]) -> tuple[int, int]:
+            itypes = set(it.get("issue_types") or [])
+            if "tail_boundary" in itypes:
+                rank = 0
+            elif itypes & {"bad_table", "bad_options", "duplicate_question", "stem_truncated"}:
+                rank = 1
+            elif "missing_answer_key" in itypes:
+                rank = 2
+            elif "missing_question" in itypes:
+                rank = 3
+            else:
+                rank = 4
+            return (rank, int(it.get("q_num") or 0))
+
+        target_issues = sorted(target_issues, key=_crop_priority)[:max_crops]
+        audit_report["crops_capped"] = {"cropped": len(target_issues), "total_issues": len(issues)}
 
     doc = fitz.open(resolved_pdf)
-    crop_thumbs: list[Image.Image] = []
+    crop_meta: list[tuple[Path, int, int]] = []
     try:
-        for issue in issues:
+        for issue in target_issues:
             qn = int(issue["q_num"])
             itypes = issue["issue_types"]
             regions = _plan_crop_regions_for_issue(qn, itypes, anchors)
@@ -819,27 +841,35 @@ def crop_audit_bundles(
                 tag = "+".join(itypes[:2])
                 label = f"Q.{qn} [{tag}] | Page {','.join(str(p) for p in issue['pages'])}"
                 combined = _vstack_images(strips, label)
+                for s_im in strips:
+                    s_im.close()
+                strips.clear()
                 crop_name = f"crop_q{qn:03d}_{itypes[0]}.png"
                 crop_path = audit_dir / crop_name
-                combined.save(crop_path, format="PNG", optimize=True)
+                combined.save(crop_path, format="PNG", compress_level=1)
+                crop_meta.append((crop_path, combined.width, combined.height))
+                combined.close()
                 issue["crop_image"] = str(crop_path)
-                crop_thumbs.append(combined)
     finally:
         doc.close()
+        try:
+            fitz.TOOLS.store_shrink(100)
+        except Exception:
+            pass
 
-    # Build composite 2-column contact sheets for quick human/visual review
+    # Build composite 2-column contact sheets reading ONE crop from disk at a time (tiny RAM footprint)
     sheets: list[str] = []
-    if crop_thumbs:
+    if crop_meta:
         per_sheet = 6
-        for s_idx in range(0, len(crop_thumbs), per_sheet):
-            chunk = crop_thumbs[s_idx : s_idx + per_sheet]
+        for s_idx in range(0, len(crop_meta), per_sheet):
+            chunk = crop_meta[s_idx : s_idx + per_sheet]
             cols = 2 if len(chunk) > 1 else 1
             rows_cnt = math.ceil(len(chunk) / cols)
-            col_w = max(im.width for im in chunk)
+            col_w = max(w for _, w, _ in chunk)
             pad = 16
             row_heights = [
                 max(
-                    chunk[r * cols + c].height
+                    chunk[r * cols + c][2]
                     for c in range(cols)
                     if r * cols + c < len(chunk)
                 )
@@ -853,10 +883,13 @@ def crop_audit_bundles(
                 for c in range(cols):
                     pos = r * cols + c
                     if pos < len(chunk):
-                        sheet.paste(chunk[pos], (pad + c * (col_w + pad), y_cur))
+                        cp = chunk[pos][0]
+                        with Image.open(cp) as cim:
+                            sheet.paste(cim, (pad + c * (col_w + pad), y_cur))
                 y_cur += row_heights[r] + pad
             sheet_path = audit_dir / f"audit_sheet_{s_idx // per_sheet + 1}.png"
-            sheet.save(sheet_path, format="PNG", optimize=True)
+            sheet.save(sheet_path, format="PNG", compress_level=3)
+            sheet.close()
             sheets.append(str(sheet_path))
 
     audit_report["audit_sheets"] = sheets
@@ -1180,6 +1213,8 @@ def audit_and_repair_output(
     include_tail_always: bool = False,
     generate_html: bool = True,
     embed_images: bool = True,
+    crop_dpi: int = 180,
+    max_crops: int | None = None,
 ) -> dict[str, Any]:
     """Run full audit, crop flagged strips to _audit/, and optionally run Vision AI repair."""
     rules = rules or dict(DEFAULT_RULES)
@@ -1202,6 +1237,8 @@ def audit_and_repair_output(
         audit_dir=audit_dir,
         pdf_path=pdf_path,
         rules=rules,
+        dpi=crop_dpi,
+        max_crops=max_crops,
     )
 
     result: dict[str, Any] = {

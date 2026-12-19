@@ -38,13 +38,19 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from ai_repair import load_dotenv
-from telegram_bot.allen_crop_adapter import SELECTABLE_CROPPERS, cropper_label, parse_cropper_from_text
-from telegram_bot.gemini_verifier import SELECTABLE_MODELS, build_model_chain
+from telegram_bot.constants import (
+    SELECTABLE_CROPPERS,
+    SELECTABLE_MODELS,
+    build_model_chain,
+    cropper_label,
+    load_dotenv_light,
+    model_label as _model_label,
+    parse_cropper_from_text,
+)
 from telegram_bot.quota_tracker import QuotaTracker
 
 
-load_dotenv(ROOT_DIR / ".env")
+load_dotenv_light(ROOT_DIR / ".env")
 
 BOT_DIR = Path(__file__).resolve().parent
 JOBS_DIR = BOT_DIR / "tmp_jobs"
@@ -116,13 +122,6 @@ class BotState:
 
     def get_cropper(self, chat_id: int) -> str:
         return self.user_croppers.get(chat_id, "none")
-
-
-def _model_label(model_key: str) -> str:
-    for k, label in SELECTABLE_MODELS:
-        if k == model_key:
-            return label
-    return model_key
 
 
 def _fmt_elapsed(seconds: float) -> str:
@@ -351,8 +350,8 @@ async def cmd_recrop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         encoding="utf-8",
     )
 
-    env = dict(os.environ)
-    env["SKIP_RAPIDOCR"] = "1"
+    env = _build_worker_env()
+    stderr_log = last_dir / "recrop_stderr.log"
     cmd = [
         sys.executable,
         str(BOT_DIR / "worker.py"),
@@ -369,17 +368,24 @@ async def cmd_recrop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         str(recrop_meta_path),
     ]
     try:
-        proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env)
-        last_status = ""
-        while proc.returncode is None:
-            if status_file.is_file():
-                cur = status_file.read_text(encoding="utf-8", errors="ignore").strip()
-                if cur and cur != last_status:
-                    last_status = cur
-                    await _safe_edit(context.application, chat_id, status_msg.message_id, cur)
-            await asyncio.sleep(3)
+        with stderr_log.open("w", encoding="utf-8") as err_fh:
+            proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env, stderr=err_fh)
+            last_status = ""
+            while proc.returncode is None:
+                if status_file.is_file():
+                    cur = status_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if cur and cur != last_status:
+                        last_status = cur
+                        await _safe_edit(context.application, chat_id, status_msg.message_id, cur)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    pass
 
         if not recrop_res_path.is_file():
+            err_tail = _tail_file(stderr_log)
+            if err_tail:
+                raise RuntimeError(f"Recrop worker exited with code {proc.returncode}:\n{err_tail}")
             raise RuntimeError(f"Recrop worker exited with code {proc.returncode}")
         res = json.loads(recrop_res_path.read_text(encoding="utf-8"))
         if not res.get("ok"):
@@ -495,20 +501,52 @@ async def _send_doc_with_retry(
     return False
 
 
+def _build_worker_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["SKIP_RAPIDOCR"] = "1"
+    env.setdefault("OPENBLAS_NUM_THREADS", "1")
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("MALLOC_ARENA_MAX", "2")
+    return env
+
+
+def _tail_file(path: Path, max_chars: int = 800) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        txt = path.read_text(encoding="utf-8", errors="ignore").strip()
+        return txt[-max_chars:] if len(txt) > max_chars else txt
+    except OSError:
+        return ""
+
+
+def _log_bot_mem(label: str) -> None:
+    try:
+        ps = Path("/proc/self/status")
+        if ps.is_file():
+            for ln in ps.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("VmRSS:"):
+                    kb = int(ln.split()[1])
+                    print(f"[BOT MEM] {label}: rss={kb / 1024:.1f}MB", flush=True)
+                    return
+    except Exception:
+        pass
+
+
 async def _run_job(app: Application, job: PdfJob) -> None:
     work_dir = JOBS_DIR / job.job_id
     work_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = work_dir / job.file_name
     result_path = work_dir / "result.json"
     status_file = work_dir / "status.txt"
+    stderr_log = work_dir / "worker_stderr.log"
 
     try:
         await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading {job.file_name}...")
         tg_file = await app.bot.get_file(job.file_id)
         await tg_file.download_to_drive(custom_path=str(pdf_path))
 
-        env = dict(os.environ)
-        env["SKIP_RAPIDOCR"] = "1"
+        env = _build_worker_env()
         cmd = [
             sys.executable,
             str(BOT_DIR / "worker.py"),
@@ -531,19 +569,27 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             str(os.environ.get("DEEP_PAGES_PER_BATCH", "4")),
         ]
         job_t0 = time.time()
-        proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env)
-        last_shown = ""
-        while proc.returncode is None:
-            if status_file.is_file():
-                cur = status_file.read_text(encoding="utf-8", errors="ignore").strip()
-                elapsed = _fmt_elapsed(time.time() - job_t0)
-                shown = f"{cur}\n⏱ Elapsed: {elapsed}" if cur else f"⏱ Elapsed: {elapsed}"
-                if shown != last_shown:
-                    last_shown = shown
-                    await _safe_edit(app, job.chat_id, job.status_message_id, shown)
-            await asyncio.sleep(5)
+        with stderr_log.open("w", encoding="utf-8") as err_fh:
+            proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env, stderr=err_fh)
+            last_shown = ""
+            while proc.returncode is None:
+                if status_file.is_file():
+                    cur = status_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    elapsed = _fmt_elapsed(time.time() - job_t0)
+                    shown = f"{cur}\n⏱ Elapsed: {elapsed}" if cur else f"⏱ Elapsed: {elapsed}"
+                    if shown != last_shown:
+                        last_shown = shown
+                        await _safe_edit(app, job.chat_id, job.status_message_id, shown)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
 
         if not result_path.is_file():
+            err_tail = _tail_file(stderr_log)
+            if err_tail:
+                print(f"[WORKER STDERR] {job.file_name}:\n{err_tail}", flush=True)
+                raise RuntimeError(f"Worker exited with code {proc.returncode} without result.json:\n{err_tail}")
             raise RuntimeError(f"Worker exited with code {proc.returncode} without result.json")
 
         res: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
@@ -709,6 +755,7 @@ async def build_and_run() -> None:
     await runner.setup()
     site = web.TCPSite(runner, host="0.0.0.0", port=port)
     await site.start()
+    _log_bot_mem("startup")
 
     try:
         while True:

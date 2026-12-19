@@ -191,23 +191,32 @@ class PdfPageCache:
         self.pdf_path = pdf_path
         self._doc: fitz.Document | None = fitz.open(pdf_path)
         self._pages: dict[int, list[dict[str, Any]]] = {}
+        self._stop_lines: dict[int, list[dict[str, Any]]] = {}
 
     def close(self) -> None:
+        self._pages.clear()
+        self._stop_lines.clear()
         if self._doc is not None:
             self._doc.close()
             self._doc = None
+            try:
+                fitz.TOOLS.store_shrink(100)
+            except Exception:
+                pass
 
     def get_page_segments(self, page_idx: int) -> list[dict[str, Any]]:
         if page_idx in self._pages:
             return self._pages[page_idx]
         if self._doc is None or page_idx < 0 or page_idx >= len(self._doc):
             self._pages[page_idx] = []
+            self._stop_lines[page_idx] = []
             return []
 
         page = self._doc[page_idx]
         w = float(page.rect.width) or 1.0
         h = float(page.rect.height) or 1.0
         raw_lines: list[dict[str, Any]] = []
+        stop_lines: list[dict[str, Any]] = []
 
         text_dict = page.get_text("dict")
         for blk in text_dict.get("blocks") or []:
@@ -228,6 +237,12 @@ class PdfPageCache:
                 cleaned, has_art = _clean_pdf_line_spans(line)
                 if not cleaned and not has_art:
                     continue
+                if cleaned and (
+                    re.match(r"^(?:[A-Z]{2}\d{3,}|NL\d{3,}|KN\d{3,})$", cleaned)
+                    or ANSWER_KEY_LINE_RE.match(cleaned)
+                    or NEXT_Q_LINE_RE.match(cleaned)
+                ):
+                    stop_lines.append({"text": cleaned, "bbox": norm_bbox})
                 if CODE_OR_META_LINE_RE.match(cleaned) and not re.match(r"^\d{1,3}$", cleaned):
                     continue
                 raw_lines.append(
@@ -240,7 +255,13 @@ class PdfPageCache:
 
         raw_lines.sort(key=lambda it: (round(it["bbox"][1] / 5.0), it["bbox"][0]))
         self._pages[page_idx] = raw_lines
+        self._stop_lines[page_idx] = stop_lines
         return raw_lines
+
+    def get_page_stop_lines(self, page_idx: int) -> list[dict[str, Any]]:
+        if page_idx not in self._stop_lines:
+            self.get_page_segments(page_idx)
+        return self._stop_lines.get(page_idx, [])
 
     def page_has_text(self, page_idx: int) -> bool:
         segs = self.get_page_segments(page_idx)
@@ -272,44 +293,25 @@ def _find_question_y_end(
     y_start: float,
     default_y_end: float,
 ) -> float:
-    """Clamp question bottom boundary using end-codes or next question number in PDF."""
+    """Clamp question bottom boundary using cached end-codes or next question number in PDF."""
     y_end = default_y_end
-    segs = page_cache.get_page_segments(page_idx)
-    if page_cache._doc is None or page_idx < 0 or page_idx >= len(page_cache._doc):
-        return y_end
-
-    page = page_cache._doc[page_idx]
-    w = float(page.rect.width) or 1.0
-    h = float(page.rect.height) or 1.0
-
-    # Check raw dict lines including KNxxxx/NLxxxx end codes which stop the question cleanly
-    text_dict = page.get_text("dict")
-    for blk in text_dict.get("blocks") or []:
-        if blk.get("type") != 0:
+    for item in page_cache.get_page_stop_lines(page_idx):
+        nx0, ny0, nx1, _ = item["bbox"]
+        cx = (nx0 + nx1) / 2.0
+        if not (col_x0 <= cx <= col_x1) or ny0 <= y_start + 15:
             continue
-        for line in blk.get("lines") or []:
-            ldir = line.get("dir") or (1.0, 0.0)
-            if abs(ldir[0]) < 0.9:
-                continue
-            bx = line.get("bbox") or [0, 0, 0, 0]
-            nx0, ny0, nx1 = bx[0] / w * 1000.0, bx[1] / h * 1000.0, bx[2] / w * 1000.0
-            cx = (nx0 + nx1) / 2.0
-            if not (col_x0 <= cx <= col_x1) or ny0 <= y_start + 15:
-                continue
-            txt, _ = _clean_pdf_line_spans(line)
-            if not txt:
-                continue
-            if re.match(r"^(?:[A-Z]{2}\d{3,}|NL\d{3,}|KN\d{3,})$", txt):
-                y_end = min(y_end, ny0)
-                continue
-            if ANSWER_KEY_LINE_RE.match(txt):
+        txt = item["text"]
+        if re.match(r"^(?:[A-Z]{2}\d{3,}|NL\d{3,}|KN\d{3,})$", txt):
+            y_end = min(y_end, ny0)
+            continue
+        if ANSWER_KEY_LINE_RE.match(txt):
+            y_end = min(y_end, ny0 - 2)
+            continue
+        m_nq = NEXT_Q_LINE_RE.match(txt)
+        if m_nq:
+            cand = int(m_nq.group(1))
+            if nx0 <= col_x0 + 55 and q_num < cand <= q_num + 5:
                 y_end = min(y_end, ny0 - 2)
-                continue
-            m_nq = NEXT_Q_LINE_RE.match(txt)
-            if m_nq:
-                cand = int(m_nq.group(1))
-                if nx0 <= col_x0 + 55 and q_num < cand <= q_num + 5:
-                    y_end = min(y_end, ny0 - 2)
     return max(y_start + 20.0, y_end)
 
 
