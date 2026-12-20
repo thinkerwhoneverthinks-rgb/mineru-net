@@ -214,19 +214,52 @@ function splitQuestionOptionTableHtml(renderedHtml, q) {
     if (closeIdx === -1) {
         return { stemHtml: renderedHtml, optTableHtml: '' };
     }
-    const afterClose = renderedHtml.slice(closeIdx + 8).replace(/<br\s*\/?>/gi, '').trim();
+
+    // Handle optional <div class="table-scroll-wrap">...</div> wrapper added by safeHtml()
+    let splitStart = lastOpen;
+    let splitEnd = closeIdx + 8;
+    const beforeSlice = renderedHtml.slice(0, lastOpen);
+    const wrapOpenMatch = beforeSlice.match(/<div\b[^>]*class\s*=\s*["'][^"']*\btable-scroll-wrap\b[^"']*["'][^>]*>\s*$/i);
+    if (wrapOpenMatch) {
+        const afterTableRaw = renderedHtml.slice(closeIdx + 8);
+        const wrapCloseMatch = afterTableRaw.match(/^\s*<\/div>/i);
+        if (wrapCloseMatch) {
+            splitStart = beforeSlice.length - wrapOpenMatch[0].length;
+            splitEnd = closeIdx + 8 + wrapCloseMatch[0].length;
+        }
+    }
+
+    const afterClose = renderedHtml.slice(splitEnd).replace(/<br\s*\/?>/gi, '').trim();
     if (afterClose) {
         return { stemHtml: renderedHtml, optTableHtml: '' };
     }
-    const tableHtml = renderedHtml.slice(lastOpen, closeIdx + 8);
-    const opts = Array.isArray(q && q.options) ? q.options.map(o => String(o || '').trim().toUpperCase()) : [];
-    const isBlankABCD = opts.length === 4 && opts[0] === 'A' && opts[1] === 'B' && opts[2] === 'C' && opts[3] === 'D';
-    const hasOptionHeader = /<th\b[^>]*>\s*option\s*<\/th>/i.test(tableHtml) || /<td>\s*(?:<b>)?\s*\(a\)\s*(?:<\/b>)?\s*<\/td>/i.test(tableHtml);
-    if (!isBlankABCD && !hasOptionHeader) {
+
+    const tableChunkHtml = renderedHtml.slice(splitStart, splitEnd);
+    const innerTableHtml = renderedHtml.slice(lastOpen, closeIdx + 8);
+    const opts = Array.isArray(q && q.options)
+        ? q.options.map(o => String(o || '').trim().toUpperCase().replace(/^[(\s]+|[)\s]+$/g, ''))
+        : [];
+    const isPlaceholderOpts = opts.length === 4 && (
+        (opts[0] === 'A' && opts[1] === 'B' && opts[2] === 'C' && opts[3] === 'D') ||
+        (opts[0] === '1' && opts[1] === '2' && opts[2] === '3' && opts[3] === '4')
+    );
+    const hasOptionHeader = /<th\b[^>]*>\s*options?\s*<\/th>/i.test(innerTableHtml);
+    const hasOptionRows = (
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(?a\)?\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml) &&
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(?b\)?\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml) &&
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(?c\)?\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml) &&
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(?d\)?\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml)
+    ) || (
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(1\)\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml) &&
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(2\)\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml) &&
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(3\)\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml) &&
+        /<t[hd]\b[^>]*>\s*(?:<(?:b|strong)>\s*)?\(4\)\s*(?:<\/(?:b|strong)>)?\s*<\/t[hd]>/i.test(innerTableHtml)
+    );
+    if (!isPlaceholderOpts && !hasOptionHeader && !hasOptionRows) {
         return { stemHtml: renderedHtml, optTableHtml: '' };
     }
-    const stemHtml = renderedHtml.slice(0, lastOpen).replace(/(?:\s*<br\s*\/?>\s*)+$/i, '').trim();
-    return { stemHtml, optTableHtml: tableHtml };
+    const stemHtml = renderedHtml.slice(0, splitStart).replace(/(?:\s*<br\s*\/?>\s*)+$/i, '').trim();
+    return { stemHtml, optTableHtml: tableChunkHtml };
 }
 window.splitQuestionOptionTableHtml = splitQuestionOptionTableHtml;
 

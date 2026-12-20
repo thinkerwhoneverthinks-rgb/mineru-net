@@ -246,19 +246,24 @@ function renderTestMode() {
                         </button>
                     </div>
                 </div>
-                ${qText ? `<div class="question-text">${typeof safeHtml === 'function' ? safeHtml(qText) : escapeHtml(qText)}</div>` : ''}
-                ${q.matchLists && typeof buildMatchLists === 'function' ? buildMatchLists(q.matchLists) : ''}
-                ${qImages.length > 1 ? `
-                    <div class="q-images-container" style="display:flex;flex-direction:column;gap:0.75rem;margin:0.75rem 0;">
-                        ${qImages.map((img, i) => typeof renderQuestionImageWrapHtml === 'function'
-                            ? renderQuestionImageWrapHtml(img, `Question Diagram ${i + 1}`)
-                            : `<div class="image-question-wrap"><img src="${img}" class="question-image" alt="Question Diagram ${i + 1}" loading="lazy" data-original-url="${img}" onerror="handleImageError(this)"></div>`
-                        ).join('')}
-                    </div>
-                ` : (qImages.length === 1 && q.type !== 'image_mcq' ? (typeof renderQuestionImageWrapHtml === 'function'
-                    ? renderQuestionImageWrapHtml(qImages[0], 'Question Diagram')
-                    : `<div class="image-question-wrap"><img src="${qImages[0]}" class="question-image" alt="Question Diagram" loading="lazy" data-original-url="${qImages[0]}" onerror="handleImageError(this)"></div>`
-                ) : '')}
+                ${(() => {
+                    const _tHtml = qText ? (typeof renderSmartQuestionText === 'function' ? renderSmartQuestionText(q) : (typeof safeHtml === 'function' ? safeHtml(qText) : escapeHtml(qText))) : '';
+                    const _sp = (_tHtml && qImages.length > 0 && typeof splitQuestionOptionTableHtml === 'function')
+                        ? splitQuestionOptionTableHtml(_tHtml, q)
+                        : { stemHtml: _tHtml, optTableHtml: '' };
+                    const _imgHtml = qImages.length > 1 ? `
+                        <div class="q-images-container" style="display:flex;flex-direction:column;gap:0.75rem;margin:0.75rem 0;">
+                            ${qImages.map((img, i) => typeof renderQuestionImageWrapHtml === 'function'
+                                ? renderQuestionImageWrapHtml(img, `Question Diagram ${i + 1}`)
+                                : `<div class="image-question-wrap"><img src="${img}" class="question-image" alt="Question Diagram ${i + 1}" loading="lazy" data-original-url="${img}" onerror="handleImageError(this)"></div>`
+                            ).join('')}
+                        </div>
+                    ` : (qImages.length === 1 && q.type !== 'image_mcq' ? (typeof renderQuestionImageWrapHtml === 'function'
+                        ? renderQuestionImageWrapHtml(qImages[0], 'Question Diagram')
+                        : `<div class="image-question-wrap"><img src="${qImages[0]}" class="question-image" alt="Question Diagram" loading="lazy" data-original-url="${qImages[0]}" onerror="handleImageError(this)"></div>`
+                    ) : '');
+                    return `${_sp.stemHtml ? `<div class="question-text">${_sp.stemHtml}</div>` : ''}${_imgHtml}${_sp.optTableHtml ? `<div class="question-text option-table-after-image">${_sp.optTableHtml}</div>` : ''}${q.matchLists && typeof buildMatchLists === 'function' ? buildMatchLists(q.matchLists) : ''}`;
+                })()}
                 ${questionHTML}
             </div>
         `;
