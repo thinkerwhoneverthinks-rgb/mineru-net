@@ -13,6 +13,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import html as _html
 import json
 import os
 import shutil
@@ -533,6 +534,56 @@ def _log_bot_mem(label: str) -> None:
         pass
 
 
+def _format_verification_table(verification: dict[str, Any] | None) -> str:
+    """Format a compact monospace PDF vs HTML verification table for Telegram."""
+    if not verification:
+        return ""
+    pdf_q = verification.get("pdf_total_questions")
+    html_q = verification.get("html_total_questions", 0)
+    q_match = verification.get("questions_match")
+    pdf_t = verification.get("pdf_total_topics")
+    html_t = verification.get("html_total_topics", 0)
+    t_match = verification.get("topics_match")
+    pdf_d = verification.get("pdf_total_diagrams")
+    html_d = verification.get("html_total_diagrams", 0)
+    d_qs = verification.get("diagram_questions", 0)
+    fc_qs = verification.get("full_crop_questions", 0)
+
+    def _fmt_val(v: Any) -> str:
+        return "-" if v is None else str(v)
+
+    def _fmt_match(flag: bool | None) -> str:
+        if flag is True:
+            return "OK"
+        if flag is False:
+            return "NO"
+        return "?"
+
+    rows = [
+        ("Questions", _fmt_val(pdf_q), str(html_q), _fmt_match(q_match)),
+        ("Topics", _fmt_val(pdf_t), str(html_t), _fmt_match(t_match)),
+        ("Diagrams (Q)", _fmt_val(pdf_d), str(d_qs), _fmt_match(pdf_d == d_qs) if pdf_d is not None else "-"),
+        ("Diagrams (img)", "-", str(html_d), "-"),
+    ]
+    if fc_qs:
+        rows.append(("Full-crop Qs", "-", str(fc_qs), "-"))
+
+    w_m = max(len("Metric"), *(len(r[0]) for r in rows))
+    w_p = max(len("PDF"), *(len(r[1]) for r in rows))
+    w_h = max(len("HTML"), *(len(r[2]) for r in rows))
+    w_ok = max(len("Match"), *(len(r[3]) for r in rows))
+    sep = f"+-{'-' * w_m}-+-{'-' * w_p}-+-{'-' * w_h}-+-{'-' * w_ok}-+"
+    lines = [
+        sep,
+        f"| {'Metric'.ljust(w_m)} | {'PDF'.rjust(w_p)} | {'HTML'.rjust(w_h)} | {'Match'.center(w_ok)} |",
+        sep,
+    ]
+    for m, p, h, ok in rows:
+        lines.append(f"| {m.ljust(w_m)} | {p.rjust(w_p)} | {h.rjust(w_h)} | {ok.center(w_ok)} |")
+    lines.append(sep)
+    return "\n".join(lines)
+
+
 async def _run_job(app: Application, job: PdfJob) -> None:
     work_dir = JOBS_DIR / job.job_id
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -643,7 +694,23 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             summary_lines.append("💡 Need a page re-cropped manually? Send /recrop p<page> (e.g. /recrop p6).")
         if res.get("ai_note"):
             summary_lines.append(f"⚠️ {res['ai_note']}")
-        await app.bot.send_message(chat_id=job.chat_id, text="\n".join(summary_lines))
+        verification = res.get("verification")
+        if verification:
+            src_label = "AI check" if verification.get("source") == "ai" else "Auto stats"
+            summary_lines.append(f"\n📊 Summary ({src_label}):")
+            tbl = _format_verification_table(verification)
+            if verification.get("missing_q_nums"):
+                summary_lines.append(f"• Missing Q#: {verification['missing_q_nums']}")
+            if verification.get("missing_topics"):
+                summary_lines.append(f"• Missing topics: {', '.join(verification['missing_topics'])}")
+            if verification.get("extra_topics"):
+                summary_lines.append(f"• Extra topics: {', '.join(verification['extra_topics'])}")
+            if verification.get("notes"):
+                summary_lines.append(f"• Note: {verification['notes']}")
+            html_msg = _html.escape("\n".join(summary_lines)) + f"\n<pre>{_html.escape(tbl)}</pre>"
+            await app.bot.send_message(chat_id=job.chat_id, text=html_msg, parse_mode="HTML")
+        else:
+            await app.bot.send_message(chat_id=job.chat_id, text="\n".join(summary_lines))
         await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ Completed: {job.file_name}")
 
         # Keep ONLY this latest job folder for `/recrop`, replacing any older one

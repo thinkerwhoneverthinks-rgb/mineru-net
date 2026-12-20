@@ -179,9 +179,12 @@ function safeHtml(text) {
     }
 
     // 0. Clean up triple-escaped JSON artifacts and excessive backslashes
+    // Only unescape genuinely double-escaped LaTeX commands — NEVER touch LaTeX row breaks `\\`
+    // inside \substack{...}, arrays, or before chemical groups like |\\Cl, ||\\O, |\\H, |\\CH_3!
     if (s.includes('\\\\\\\"')) s = s.replace(/\\\\\\"/g, '"');
     if (s.includes('\\\\\"')) s = s.replace(/\\\\"/g, '"');
-    s = s.replace(/\\\\([a-zA-Z]+)/g, '\\$1');
+    const _knownTexCmd = /^(?:mathrm|mathbf|mathit|text|textbf|textit|textrm|textsf|frac|dfrac|tfrac|cfrac|sqrt|left|right|begin|end|underset|overset|substack|xrightarrow|xleftarrow|longrightarrow|longleftarrow|rightarrow|leftarrow|rightleftharpoons|leftrightarrow|Rightarrow|Leftarrow|Leftrightarrow|equiv|approx|neq|ne|leq|le|geq|ge|times|cdot|div|pm|mp|circ|deg|infty|sum|prod|int|iint|lim|sin|cos|tan|cot|sec|csc|log|ln|exp|vec|hat|bar|dot|ddot|overline|underline|tilde|widetilde|widehat|alpha|beta|gamma|delta|Delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|Omega|Gamma|Lambda|Phi|Psi|Sigma|Theta|Pi|partial|nabla|forall|exists|in|notin|subset|supset|subseteq|supseteq|cup|cap|space|quad|qquad|big|Big|bigg|Bigg|ce|pu|cancel|bcancel|xcancel|enclose|color|boxed|rm|bf|it|sf|tt|cal|scr|frak|bb|propto|parallel|perp|angle|triangle|degree|prime|ldots|cdots|vdots|ddots)$/;
+    s = s.replace(/(\\\\+)([a-zA-Z]+)/g, (match, slashes, cmd) => (slashes.length === 2 && _knownTexCmd.test(cmd)) ? '\\' + cmd : match);
 
     // 0.1. Fix nested minus signs in superscripts (e.g. s^{$-$1} -> s^{-1})
     s = s.replace(/\{\s*\$\s*-\s*\$\s*([0-9]+)\s*\}/g, '{-$1}');

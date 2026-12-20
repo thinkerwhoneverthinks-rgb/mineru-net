@@ -38,7 +38,7 @@ from convert_to_quizzy import DEFAULT_RULES, convert_mineru_dir, deep_merge_rule
 from render_quizzy_html import write_question_cafe_html
 from telegram_bot.allen_crop_adapter import apply_allen_full_crops
 from telegram_bot.constants import build_model_chain, cropper_label
-from telegram_bot.gemini_verifier import GeminiVerifier
+from telegram_bot.gemini_verifier import GeminiVerifier, build_verification_result, compute_html_stats
 from telegram_bot.quota_tracker import QuotaTracker
 
 
@@ -260,6 +260,7 @@ def process_single_pdf(
     missing_diags_map: dict[int, dict[str, Any]] = {}
     gemini_full_crops: set[int] = set()
     ai_note = ""
+    verifier: GeminiVerifier | None = None
 
     if gemini_key:
         _emit_status(status_file, f"🤖 Step 2c/3: Connecting to Gemini ({model_prefs[0]})...")
@@ -349,6 +350,35 @@ def process_single_pdf(
     zip_path = _build_zip_bundle(out_dir, slug)
     _release_mem("after_final_bundle")
 
+    # Final AI reconciliation check (PDF vs HTML total questions, topics, and diagrams)
+    html_stats = compute_html_stats(quizzy_json)
+    verification: dict[str, Any] = build_verification_result(
+        html_stats,
+        fallback_note="Deterministic HTML stats (AI check unavailable).",
+    )
+    if gemini_key:
+        try:
+            verify_client = verifier or GeminiVerifier(
+                api_key=gemini_key,
+                quota_tracker=quota,
+                model_preferences=model_prefs,
+                pace_seconds=float(os.environ.get("GEMINI_PACE_SECONDS", "14")),
+                on_status=lambda m: _emit_status(status_file, m),
+            )
+            verification = verify_client.run_final_ai_verification(
+                pdf_path=pdf_path,
+                ocr_dir=ocr_dir,
+                quizzy_json=quizzy_json,
+                tmp_dir=tmp_dir,
+            )
+        except Exception as v_exc:
+            verification = build_verification_result(
+                html_stats,
+                fallback_note=f"AI verification skipped: {str(v_exc)[:120]}",
+            )
+            _emit_status(status_file, f"⚠️ Final AI check skipped: {v_exc}")
+    _release_mem("after_final_verify")
+
     # Free temporary rendered pages immediately
     shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -388,6 +418,7 @@ def process_single_pdf(
         "cropper": cropper_key,
         "full_crop_summary": full_crop_summary,
         "missing_diagrams": missing_diagrams,
+        "verification": verification,
         "ai_note": ai_note,
         "html_path": str(html_path),
         "json_path": str(json_path),
@@ -495,9 +526,15 @@ def recrop_missing_diagrams(
                         shutil.copy2(src, out_images_dir / dest_name)
                         q_images.setdefault(cur_q, []).append(f"images/{dest_name}")
 
-            wanted_qs = {int(it["q_num"]) for it in target_items if int(it.get("page") or 0) == p_num}
+            wanted_qs = {
+                int(it["q_num"])
+                for it in target_items
+                if int(it.get("page") or 0) == p_num and int(it.get("q_num") or 0) > 0
+            }
             matched_any = False
             for qn, imgs in q_images.items():
+                if qn <= 0:
+                    continue
                 if not wanted_qs or qn in wanted_qs:
                     patch_qs[str(qn)] = {"stem_images": imgs}
                     attached_summary.append(f"Q.{qn} (p.{p_num}): attached {len(imgs)} cropped image(s)")

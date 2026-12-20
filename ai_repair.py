@@ -1173,15 +1173,38 @@ def _merge_repairs_into_file(local_repairs_path: Path, new_patch: dict[str, Any]
 
     merged_patches = dict(existing.get("patch_questions") or {})
     for k, v in (new_patch.get("patch_questions") or {}).items():
-        merged_patches[str(k)] = {**merged_patches.get(str(k), {}), **v}
+        key = str(k)
+        prev = dict(merged_patches.get(key) or {})
+        incoming = dict(v or {})
+        # Protect full-crop `image_mcq` cards: never let a later text patch re-add duplicate question/options
+        # unless it explicitly changes `type` away from `image_mcq`.
+        if prev.get("type") == "image_mcq" and incoming.get("type", "image_mcq") == "image_mcq":
+            incoming.pop("question", None)
+            incoming.pop("options", None)
+            if prev.get("stem_images") and "stem_images" in incoming and not incoming["stem_images"]:
+                incoming.pop("stem_images", None)
+        merged_entry = {**prev, **incoming}
+        if merged_entry.get("type") == "image_mcq" and merged_entry.get("stem_images"):
+            merged_entry["question"] = ""
+            merged_entry["options"] = ["A", "B", "C", "D"]
+            merged_entry["optionImages"] = None
+        merged_patches[key] = merged_entry
 
     ins_map = {int(it["q_num"]): dict(it) for it in (existing.get("insert_questions") or [])}
     for it in (new_patch.get("insert_questions") or []):
         ins_map[int(it["q_num"])] = dict(it)
 
+    # Conflict guard: NEVER keep a question in `delete_questions` if it is also patched or inserted!
+    # (Fixes Photosynthesis Q.83/Q.101 and Respiration Q.75/Q.76 being deleted despite having valid patches.)
+    protected_from_delete = {
+        int(k) for k in merged_patches if str(k).isdigit() and int(k) > 0
+    } | set(ins_map.keys())
     merged_del = sorted(
-        {int(x) for x in (existing.get("delete_questions") or [])}
-        | {int(x) for x in (new_patch.get("delete_questions") or [])}
+        (
+            {int(x) for x in (existing.get("delete_questions") or [])}
+            | {int(x) for x in (new_patch.get("delete_questions") or [])}
+        )
+        - protected_from_delete
     )
 
     merged_ak = dict(existing.get("answer_key_patches") or {})

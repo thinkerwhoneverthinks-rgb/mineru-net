@@ -1813,7 +1813,8 @@ def convert_mineru_dir(
 
             for qi, rq in enumerate(raw_qs):
                 q_num = rq["q_num"]
-                if q_num in delete_set:
+                # Conflict guard: never delete a question that also has a repair patch in patch_map
+                if q_num in delete_set and q_num not in patch_map:
                     repaired_questions += 1
                     continue
                 next_q_hint = None
@@ -1914,6 +1915,11 @@ def convert_mineru_dir(
                         q_obj.pop("optionImages", None)
                     elif opt_img_patch != "KEEP" and isinstance(opt_img_patch, list):
                         q_obj["optionImages"] = [register_img(im) if im else None for im in opt_img_patch]
+                    # Rule: full question+option image cards (`image_mcq`) must NOT show duplicate text/options
+                    if q_obj.get("type") == "image_mcq" and (q_obj.get("image_url") or q_obj.get("images")):
+                        q_obj["question"] = ""
+                        q_obj["options"] = ["A", "B", "C", "D"]
+                        q_obj.pop("optionImages", None)
                     if "explanation" in p_cfg and p_cfg["explanation"] is not None:
                         q_obj["explanation"] = str(p_cfg["explanation"])
                     if "explanation_images" in p_cfg:
@@ -1932,7 +1938,11 @@ def convert_mineru_dir(
                 topic_groups.setdefault(topic_name, []).append(q_obj)
                 total_questions += 1
 
-            existing_nums = {rq["q_num"] for rq in raw_qs if rq["q_num"] not in delete_set}
+            existing_nums = {
+                rq["q_num"]
+                for rq in raw_qs
+                if not (rq["q_num"] in delete_set and rq["q_num"] not in patch_map)
+            }
             for ins in insert_list:
                 ins_num = int(ins["q_num"])
                 if ins_num in existing_nums:
