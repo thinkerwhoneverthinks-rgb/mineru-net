@@ -22,12 +22,21 @@ except Exception:
 
 DEFAULT_GEMINI_FAST = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-helium"]
 DEFAULT_GEMINI_STRONG = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash"]
-DEFAULT_OR_FAST = ["google/gemini-2.5-flash", "google/gemini-2.0-flash-001"]
-DEFAULT_OR_STRONG = ["google/gemini-2.5-pro", "anthropic/claude-sonnet-4", "google/gemini-2.5-flash"]
+DEFAULT_OR_FAST = [
+    "google/gemini-3.1-flash-lite",
+    "google/gemini-2.5-flash-lite",
+    "google/gemini-3.6-flash",
+]
+DEFAULT_OR_STRONG = [
+    "google/gemini-3.8-flash",
+    "google/gemini-2.5-pro-preview",
+    "anthropic/claude-sonnet-4.6",
+]
 
 RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", re.IGNORECASE)
 RETRY_IN_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 DAILY_HINTS = ("perday", "per day", "rpd", "daily quota", "requests per day", "generate_content_free_tier_requests")
+PERMANENT_HINTS = ("404", "no longer available", "not found", "no provider serves", "model_not_found")
 TRANSIENT_HINTS = ("429", "502", "503", "504", "resource_exhausted", "overloaded", "unavailable", "timeout", "rate limit")
 
 
@@ -86,6 +95,7 @@ class MultiProviderRouter:
         pace_seconds: float = 4.0,
         max_retries: int = 2,
         on_status: Callable[[str], None] | None = None,
+        provider_override: str | None = None,
     ) -> None:
         self.gemini_key = (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
         self.openrouter_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
@@ -95,7 +105,11 @@ class MultiProviderRouter:
         self._last_ts = 0.0
         self._exhausted: set[str] = set()
 
-        self.provider_order = _split_csv(os.environ.get("AI_V2_PROVIDER_ORDER"), ["openrouter", "gemini"])
+        pref = (provider_override or "").strip().lower()
+        if pref in ("gemini", "openrouter"):
+            self.provider_order = [pref]
+        else:
+            self.provider_order = _split_csv(os.environ.get("AI_V2_PROVIDER_ORDER"), ["openrouter", "gemini"])
         self.gemini_client = None
         if self.gemini_key and genai is not None:
             self.gemini_client = genai.Client(api_key=self.gemini_key)
@@ -247,6 +261,10 @@ class MultiProviderRouter:
                     if any(h in low for h in DAILY_HINTS):
                         self._exhausted.add(key)
                         self._emit(f"⚠️ {key} hit daily limit on {label}; switching provider/model...")
+                        break
+                    if any(h in low for h in PERMANENT_HINTS):
+                        self._exhausted.add(key)
+                        self._emit(f"⚠️ {key} unavailable on {label} (skipping for this run): {err_txt[:150]}")
                         break
                     if any(h in low for h in TRANSIENT_HINTS) and attempt + 1 < self.max_retries:
                         m = RETRY_DELAY_RE.search(err_txt) or RETRY_IN_RE.search(err_txt)

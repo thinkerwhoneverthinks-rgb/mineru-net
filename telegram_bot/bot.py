@@ -39,9 +39,12 @@ if str(ROOT_DIR) not in sys.path:
 
 from telegram_bot.constants import (
     SELECTABLE_CROPPERS,
+    SELECTABLE_PROVIDERS,
     cropper_label,
     load_dotenv_light,
     parse_cropper_from_text,
+    parse_provider_from_text,
+    provider_label,
 )
 
 load_dotenv_light(ROOT_DIR / ".env")
@@ -72,6 +75,7 @@ class PdfJob:
     status_message_id: int
     chapter_override: str | None = None
     cropper: str = "none"
+    provider: str = "auto"
     cancelled: bool = False
 
 
@@ -82,10 +86,14 @@ class BotState:
         self.active_proc: asyncio.subprocess.Process | None = None
         self.pending_jobs: list[PdfJob] = []
         self.user_croppers: dict[int, str] = {}
+        self.user_providers: dict[int, str] = {}
         self.worker_task: asyncio.Task[None] | None = None
 
     def get_cropper(self, chat_id: int) -> str:
         return self.user_croppers.get(chat_id, "none")
+
+    def get_provider(self, chat_id: int) -> str:
+        return self.user_providers.get(chat_id, "auto")
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -143,12 +151,55 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
     cur_crop = STATE.get_cropper(update.effective_chat.id)
+    cur_prov = STATE.get_provider(update.effective_chat.id)
     await update.message.reply_text(
         "👋 *Minerunet AI v2 Bot*\n\n"
+        f"AI Provider: *{provider_label(cur_prov)}*\n"
         f"Allen full-cropper: *{cropper_label(cur_crop)}*\n"
         "Send any PDF (add a caption to set a custom chapter name, or include `old allen` / `new allen`).\n"
-        "• Pipeline: MinerU draft → 3-page AI batches (OpenRouter + Gemini) → strong verify → 300 DPI crops + SVGs → HTML + ZIP\n"
-        "• Commands: `/crop`, `/queue`, `/cancel`, `/help`",
+        "• Pipeline: MinerU draft → 3-page AI batches (OpenRouter / Gemini) → strong verify → 300 DPI crops + SVGs → HTML + ZIP\n"
+        "• Commands: `/provider`, `/crop`, `/queue`, `/cancel`, `/help`",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_provider(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    chat_id = update.effective_chat.id
+    if context.args:
+        parsed = parse_provider_from_text(" ".join(context.args))
+        if parsed is not None:
+            STATE.user_providers[chat_id] = parsed
+            await update.message.reply_text(
+                f"✅ AI Provider set to *{provider_label(parsed)}*.",
+                parse_mode="Markdown",
+            )
+            return
+    cur = STATE.get_provider(chat_id)
+    rows = [
+        [InlineKeyboardButton(f"{'✅ ' if k == cur else ''}{label}", callback_data=f"prov:{k}")]
+        for k, label in SELECTABLE_PROVIDERS
+    ]
+    await update.message.reply_text(
+        "Choose which AI provider to use for extraction, verification & SVGs:\n"
+        f"Current: *{provider_label(cur)}*",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def handle_provider_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    choice = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    if choice not in {k for k, _ in SELECTABLE_PROVIDERS}:
+        return
+    STATE.user_providers[update.effective_chat.id] = choice
+    await q.edit_message_text(
+        f"✅ AI Provider set to *{provider_label(choice)}*",
         parse_mode="Markdown",
     )
 
@@ -248,9 +299,10 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if caption_crop is not None and raw_caption.lower().replace("_", " ") in ("old allen", "new allen", "allen old", "allen new", "off", "none", "no crop", "nocrop"):
         custom_name = None
 
+    chosen_provider = STATE.get_provider(chat_id)
     pos = len(STATE.pending_jobs) + (1 if STATE.active_job else 0) + 1
     status_msg = await update.message.reply_text(
-        f"📥 Queued #{pos}: {doc.file_name} (crop: {cropper_label(chosen_cropper)})"
+        f"📥 Queued #{pos}: {doc.file_name} (ai: {chosen_provider}, crop: {cropper_label(chosen_cropper)})"
         + (f" — as: {custom_name}" if custom_name else ""),
         reply_markup=_cancel_markup(job_id),
     )
@@ -262,6 +314,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         status_message_id=status_msg.message_id,
         chapter_override=custom_name,
         cropper=chosen_cropper,
+        provider=chosen_provider,
     )
     STATE.pending_jobs.append(job)
     await STATE.queue.put(job)
@@ -297,6 +350,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             str(status_file),
             "--cropper",
             job.cropper,
+            "--provider",
+            job.provider,
         ]
         if job.chapter_override:
             cmd.extend(["--chapter", job.chapter_override])
@@ -359,6 +414,8 @@ async def _worker_loop(app: Application) -> None:
         STATE.active_job = job
         try:
             await _run_job(app, job)
+        except Exception as exc:
+            print(f"[BOT] Unexpected worker loop error: {exc}", flush=True)
         finally:
             STATE.active_job = None
             STATE.active_proc = None
@@ -376,6 +433,7 @@ async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Intro & usage"),
+            BotCommand("provider", "Choose AI provider (Auto/OpenRouter/Gemini)"),
             BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
             BotCommand("help", "How to use the bot"),
             BotCommand("queue", "Show running & queued PDFs"),
@@ -423,12 +481,14 @@ def main() -> None:
     app = Application.builder().token(token).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("provider", cmd_provider))
     app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CallbackQueryHandler(handle_provider_callback, pattern=r"^prov:"))
     app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel:"))
-    app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
+    app.add_handler(MessageHandler(filters.Document.PDF | filters.Document.FileExtension("pdf"), handle_pdf))
 
     render_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
     if render_url:

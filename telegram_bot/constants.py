@@ -28,6 +28,12 @@ SELECTABLE_CROPPERS: list[tuple[str, str]] = [
     ("new_allen", "New Allen Cropper"),
 ]
 
+SELECTABLE_PROVIDERS: list[tuple[str, str]] = [
+    ("auto", "Auto (OpenRouter → Gemini)"),
+    ("openrouter", "OpenRouter only"),
+    ("gemini", "Gemini only"),
+]
+
 
 def norm_model_name(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
@@ -69,6 +75,25 @@ def parse_cropper_from_text(text: str | None) -> str | None:
 
 def cropper_label(key: str) -> str:
     for k, label in SELECTABLE_CROPPERS:
+        if k == key:
+            return label
+    return key
+
+
+def parse_provider_from_text(text: str | None) -> str | None:
+    """Parse AI provider override ('openrouter', 'gemini', 'auto') from command text."""
+    low = (text or "").strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+    if low in ("openrouter", "or"):
+        return "openrouter"
+    if low in ("gemini", "google"):
+        return "gemini"
+    if low in ("auto", "both"):
+        return "auto"
+    return None
+
+
+def provider_label(key: str) -> str:
+    for k, label in SELECTABLE_PROVIDERS:
         if k == key:
             return label
     return key

@@ -261,6 +261,7 @@ def run_ai_v2_pipeline(
     pages_per_batch: int = 3,
     crop_dpi: int = 300,
     cropper_key: str = "none",
+    provider_override: str = "auto",
 ) -> dict[str, Any]:
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
@@ -314,9 +315,12 @@ def run_ai_v2_pipeline(
     router = MultiProviderRouter(
         pace_seconds=float(os.environ.get("AI_V2_PACE_SECONDS", "3")),
         on_status=emit,
+        provider_override=provider_override,
     )
     if not router.has_any_provider():
-        raise RuntimeError("No AI provider key found! Set OPENROUTER_API_KEY and/or GEMINI_API_KEY.")
+        raise RuntimeError(
+            f"No AI provider key found for '{provider_override}'! Set OPENROUTER_API_KEY and/or GEMINI_API_KEY."
+        )
 
     ordered_qs, ak_map, pages_scanned = extract_pdf_in_batches(
         pdf_path=pdf_path,
