@@ -23,17 +23,78 @@ def _norm_correct(val: Any) -> int | None:
     return OPT_MAP.get(s)
 
 
-def _norm_bbox(b: Any) -> list[float] | None:
+def _norm_box_2d(b: Any) -> list[float] | None:
+    """Normalize Gemini-native [ymin, xmin, ymax, xmax] bbox in 0..1000 space."""
     if not isinstance(b, list) or len(b) != 4:
         return None
     try:
         vals = [float(x) for x in b]
     except (TypeError, ValueError):
         return None
-    x0, y0, x1, y1 = vals
+    y0, x0, y1, x1 = vals
     if x1 <= x0 or y1 <= y0:
         return None
-    return [max(0.0, min(995.0, x0)), max(0.0, min(995.0, y0)), max(5.0, min(1000.0, x1)), max(5.0, min(1000.0, y1))]
+    return [
+        max(0.0, min(995.0, y0)),
+        max(0.0, min(995.0, x0)),
+        max(5.0, min(1000.0, y1)),
+        max(5.0, min(1000.0, x1)),
+    ]
+
+
+def _norm_bbox_xy_to_yx(b: Any) -> list[float] | None:
+    """Convert legacy [x0, y0, x1, y1] bbox in 0..1000 space to [ymin, xmin, ymax, xmax]."""
+    if not isinstance(b, list) or len(b) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = [float(x) for x in b]
+    except (TypeError, ValueError):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return _norm_box_2d([y0, x0, y1, x1])
+
+
+def _mineru_images_by_page(ocr_dir: Path | None) -> tuple[dict[int, list[dict[str, Any]]], dict[str, dict[str, Any]]]:
+    """Extract real MinerU-detected image bboxes/paths keyed by page and compact `mid`."""
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    by_id: dict[str, dict[str, Any]] = {}
+    if ocr_dir is None:
+        return by_page, by_id
+    cl_files = sorted(ocr_dir.glob("*_content_list.json"))
+    if not cl_files:
+        return by_page, by_id
+    cl_path = cl_files[0]
+    try:
+        blocks = json.loads(cl_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return by_page, by_id
+
+    seq = 1
+    for b in blocks:
+        if b.get("type") != "image":
+            continue
+        pi = b.get("page_idx")
+        if pi is None:
+            continue
+        p1 = int(pi) + 1
+        rel_img = str(b.get("img_path") or "").strip()
+        abs_img = ""
+        if rel_img:
+            cand = (cl_path.parent / rel_img).resolve()
+            if cand.is_file():
+                abs_img = str(cand)
+        raw_bb = b.get("bbox")
+        box_2d = _norm_bbox_xy_to_yx(raw_bb)
+        if not abs_img and box_2d is None:
+            continue
+        mid = f"m{seq}"
+        seq += 1
+        cap = " ".join(str(x) for x in (b.get("img_caption") or [])).strip()[:60]
+        rec: dict[str, Any] = {"mid": mid, "p": p1, "box_2d": box_2d, "img_path": abs_img, "cap": cap}
+        by_page.setdefault(p1, []).append(rec)
+        by_id[mid] = rec
+    return by_page, by_id
 
 
 def _mineru_text_by_page(ocr_dir: Path | None) -> dict[int, str]:
@@ -91,14 +152,22 @@ def _build_batch_prompt(
     total_pages: int,
     draft_text: str,
     last_topic: str,
+    mineru_imgs_hint: str = "",
 ) -> str:
     p_desc = ", ".join(str(p) for p in page_nums)
+    mineru_block = (
+        "\nMinerU detected image figures on these pages (STRONGLY PREFER referencing these exact `mid` IDs whenever a figure matches!):\n"
+        f"{mineru_imgs_hint}\n"
+        if mineru_imgs_hint
+        else ""
+    )
     return (
         f"Extract ALL main-exercise questions, topics, visuals, and any visible Answer Key from "
         f"chapter '{chapter_title}' — PDF page(s) {p_desc} of {total_pages}.\n"
         f"Active topic continuing from previous page: {json.dumps(last_topic, ensure_ascii=False)}\n\n"
         "MinerU OCR draft text for these exact page(s) (use as speed aid, ALWAYS trust the PDF page images for exact wording, order, headings, and figures):\n"
-        f"{draft_text[:18000]}\n\n"
+        f"{draft_text[:18000]}\n"
+        f"{mineru_block}\n"
         "CRITICAL RULES:\n"
         "1. Skip running page headers/footers (e.g. `Biology | Chapter`, `| Chapter`, `Team Kohinoor`, `mtG`, `(Page 12)`, watermarks, `PROGRESS CHECK`, `Check your score`, `Exam Archive` after main exercise).\n"
         "2. `t` (topic): exact printed subtopic/topic heading directly above each question (preserve printed numbers like `4.3 Inheritance of Two Genes` or `IUPAC NAME`). NEVER invent or use a running header as a topic. Carry forward the previous topic until a new real printed heading appears.\n"
@@ -107,22 +176,66 @@ def _build_batch_prompt(
         "5. Visuals — attach EVERY figure strictly to its OWN question (`si`) or exact option slot (`oi` length 4, `null` for text-only options). NEVER attach Q.41's diagram to Q.40!\n"
         "   Classify each visual by `k`:\n"
         "   - Simple straight-chain formula (e.g. `CH3CH2CONH2`): write inline LaTeX `$...$` inside `q`/`o` (no image entry needed).\n"
-        "   - Branched chemical chain, 2D math/physics graph (`v-t`, `x-t`, `a-t`), or simple geometric/vector diagram: `{\"k\": \"svg\", \"p\": <1-based PDF page>, \"b\": [x0,y0,x1,y1], \"d\": \"<short desc>\"}`.\n"
-        "   - Complex ring structure, 3D wedge-dash, multi-part card, biology/anatomy/illustrated diagram: `{\"k\": \"crop\", \"p\": <1-based PDF page>, \"b\": [x0,y0,x1,y1], \"d\": \"<short desc>\"}`.\n"
-        "   `b` MUST be tight normalized coordinates `[x0, y0, x1, y1]` in 0..1000 space (left, top, right, bottom) covering the COMPLETE figure + its axis/labels without clipping or adjacent text.\n"
+        "   - Branched chemical chain, 2D math/physics graph (`v-t`, `x-t`, `a-t`), or simple geometric/vector diagram: `k`: `svg`.\n"
+        "   - Complex ring structure, 3D wedge-dash, multi-part card, biology/anatomy/illustrated diagram, circuit: `k`: `crop`.\n"
+        "   COORDINATE ORDER (VERY IMPORTANT): ALWAYS use Gemini-native `box_2d`: `[ymin, xmin, ymax, xmax]` in 0..1000 space (TOP, LEFT, BOTTOM, RIGHT — Y comes FIRST!).\n"
+        "   If a figure matches one of the MinerU `mid` entries listed above, include `\"mid\": \"mX\"` so we use MinerU's pixel-exact crop!\n"
         "6. If a question spans from the previous page (continuation with NO new Q number), put only `\"cont\": true` with its fields inside `qs` (or skip if it has no question number).\n"
         "7. If an `ANSWER KEY` table for the main exercise is visible on these pages, return ALL key pairs in `ak` as `{\"<q_num>\": 0}` where `a/1→0, b/2→1, c/3→2, d/4→3`.\n"
         "8. Keep JSON COMPACT using ONLY these short keys!\n\n"
         "STRICT JSON OUTPUT:\n"
         '{"last_t": "<topic active at end of page>", '
         '"qs": [{"n": 1, "t": "<topic>", "q": "...", "o": ["...","...","...","..."], '
-        '"si": [{"k": "crop", "p": 1, "b": [120,200,450,380], "d": "fig"}], '
+        '"si": [{"k": "crop", "mid": "m1", "p": 1, "box_2d": [200,120,380,450], "d": "fig"}], '
         '"oi": null, "a": null}], '
         '"ak": {"1": 0, "2": 3}}'
     )
 
 
-def _sanitize_batch(raw: dict[str, Any], fallback_topic: str) -> dict[str, Any]:
+def _sanitize_visual_item(
+    s_item: Any,
+    mineru_img_map: dict[str, dict[str, Any]] | None,
+    default_desc: str,
+) -> dict[str, Any] | None:
+    if not isinstance(s_item, dict):
+        return None
+    k = "svg" if str(s_item.get("k") or "").lower() == "svg" else "crop"
+    desc = str(s_item.get("d") or default_desc).strip()[:100]
+
+    # Prefer exact MinerU detected image / bbox when referenced via `mid`
+    mid = str(s_item.get("mid") or "").strip()
+    if mid and mineru_img_map and mid in mineru_img_map:
+        mrec = mineru_img_map[mid]
+        return {
+            "k": k,
+            "p": int(mrec["p"]),
+            "box_2d": mrec.get("box_2d"),
+            "img_path": mrec.get("img_path") or "",
+            "mid": mid,
+            "d": desc,
+        }
+
+    # Gemini-native [ymin, xmin, ymax, xmax]
+    box_2d = _norm_box_2d(s_item.get("box_2d"))
+    # Fallback to legacy `b` [x0, y0, x1, y1]
+    if box_2d is None and s_item.get("b") is not None:
+        box_2d = _norm_bbox_xy_to_yx(s_item.get("b"))
+    if box_2d is None:
+        return None
+    try:
+        pg = int(s_item.get("p") or 0)
+    except (TypeError, ValueError):
+        return None
+    if pg <= 0:
+        return None
+    return {"k": k, "p": pg, "box_2d": box_2d, "d": desc}
+
+
+def _sanitize_batch(
+    raw: dict[str, Any],
+    fallback_topic: str,
+    mineru_img_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     last_t = str(raw.get("last_t") or fallback_topic).strip() or fallback_topic
     clean_qs: list[dict[str, Any]] = []
     for it in raw.get("qs") or []:
@@ -147,34 +260,16 @@ def _sanitize_batch(raw: dict[str, Any], fallback_topic: str) -> dict[str, Any]:
 
         si: list[dict[str, Any]] = []
         for s_item in it.get("si") or []:
-            if not isinstance(s_item, dict):
-                continue
-            bb = _norm_bbox(s_item.get("b"))
-            if bb is None:
-                continue
-            try:
-                pg = int(s_item.get("p") or 0)
-            except (TypeError, ValueError):
-                continue
-            if pg <= 0:
-                continue
-            k = "svg" if str(s_item.get("k") or "").lower() == "svg" else "crop"
-            si.append({"k": k, "p": pg, "b": bb, "d": str(s_item.get("d") or "figure").strip()[:100]})
+            parsed_vi = _sanitize_visual_item(s_item, mineru_img_map, "figure")
+            if parsed_vi is not None:
+                si.append(parsed_vi)
 
         oi: list[dict[str, Any] | None] | None = None
         if isinstance(it.get("oi"), list) and any(isinstance(x, dict) for x in it["oi"]):
             oi = []
             for slot in it["oi"][:4]:
-                if isinstance(slot, dict) and _norm_bbox(slot.get("b")) is not None:
-                    try:
-                        pg = int(slot.get("p") or 0)
-                    except (TypeError, ValueError):
-                        pg = 0
-                    if pg > 0:
-                        k = "svg" if str(slot.get("k") or "").lower() == "svg" else "crop"
-                        oi.append({"k": k, "p": pg, "b": _norm_bbox(slot["b"]), "d": str(slot.get("d") or "option figure").strip()[:100]})
-                        continue
-                oi.append(None)
+                parsed_oi = _sanitize_visual_item(slot, mineru_img_map, "option figure")
+                oi.append(parsed_oi)
             while len(oi) < 4:
                 oi.append(None)
             if not any(x is not None for x in oi):
@@ -225,6 +320,7 @@ def extract_pdf_in_batches(
     tmp_png_dir.mkdir(parents=True, exist_ok=True)
 
     mineru_pages = _mineru_text_by_page(ocr_dir)
+    mineru_imgs_by_pg, mineru_img_map = _mineru_images_by_page(ocr_dir)
     doc = fitz.open(pdf_path)
     total_pages = len(doc)
     sol_start = _detect_solution_start(mineru_pages, total_pages)
@@ -255,6 +351,7 @@ def extract_pdf_in_batches(
 
         pngs: list[Path] = []
         draft_parts: list[str] = []
+        img_hint_parts: list[str] = []
         try:
             for p1 in p_nums:
                 out_png = tmp_png_dir / f"p{p1:02d}.png"
@@ -262,8 +359,19 @@ def extract_pdf_in_batches(
                 pngs.append(out_png)
                 if mineru_pages.get(p1):
                     draft_parts.append(f"--- PAGE {p1} ---\n{mineru_pages[p1]}")
+                for mrec in mineru_imgs_by_pg.get(p1) or []:
+                    bb_txt = mrec.get("box_2d")
+                    cap_txt = f" ({mrec['cap']})" if mrec.get("cap") else ""
+                    img_hint_parts.append(f"- mid={mrec['mid']} p={p1} box_2d={bb_txt}{cap_txt}")
 
-            prompt = _build_batch_prompt(chapter_title, p_nums, total_pages, "\n\n".join(draft_parts), last_t)
+            prompt = _build_batch_prompt(
+                chapter_title,
+                p_nums,
+                total_pages,
+                "\n\n".join(draft_parts),
+                last_t,
+                mineru_imgs_hint="\n".join(img_hint_parts[:40]),
+            )
             emit(f"🤖 AI v2 extracting pages {p_nums[0]}–{p_nums[-1]} of {q_end_page}...")
             try:
                 raw = router.generate_json(
@@ -273,7 +381,7 @@ def extract_pdf_in_batches(
                     label=f"extract_p{p_nums[0]}-{p_nums[-1]}",
                     max_tokens=8192,
                 )
-                parsed = _sanitize_batch(raw, last_t)
+                parsed = _sanitize_batch(raw, last_t, mineru_img_map=mineru_img_map)
             except Exception as exc:
                 if allow_split and len(p_nums) > 1:
                     emit(f"⚠️ Batch p.{p_nums[0]}–{p_nums[-1]} failed ({str(exc)[:80]}); splitting to 1-page retries...")

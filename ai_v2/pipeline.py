@@ -44,13 +44,20 @@ def slugify(text: str) -> str:
     return s or "item"
 
 
-def _crop_bbox_300dpi(doc: fitz.Document, page_1idx: int, bbox_1000: list[float], out_path: Path, pad: float = 6.0) -> bool:
+def _crop_box_2d_300dpi(
+    doc: fitz.Document,
+    page_1idx: int,
+    box_2d_1000: list[float],
+    out_path: Path,
+    pad: float = 6.0,
+) -> bool:
+    """Crop Gemini-native [ymin, xmin, ymax, xmax] (0..1000 space) at 300 DPI."""
     if page_1idx < 1 or page_1idx > len(doc):
         return False
     page = doc[page_1idx - 1]
     w = float(page.rect.width) or 1.0
     h = float(page.rect.height) or 1.0
-    x0, y0, x1, y1 = bbox_1000
+    y0, x0, y1, x1 = box_2d_1000
     x0 = max(0.0, x0 - pad)
     y0 = max(0.0, y0 - pad)
     x1 = min(1000.0, x1 + pad)
@@ -60,6 +67,89 @@ def _crop_bbox_300dpi(doc: fitz.Document, page_1idx: int, bbox_1000: list[float]
         return False
     page.get_pixmap(clip=rect, dpi=300).save(str(out_path))
     return True
+
+
+def _save_visual_item_300dpi(doc: fitz.Document, item: dict[str, Any], out_path: Path) -> bool:
+    """Prefer MinerU's actual cropped image / exact bbox, else crop Gemini box_2d at 300 DPI."""
+    # 1. If MinerU provided a real cropped image file, copy it directly (pixel-accurate!)
+    img_path_str = str(item.get("img_path") or "").strip()
+    if img_path_str:
+        src = Path(img_path_str)
+        if src.is_file():
+            try:
+                from PIL import Image
+
+                with Image.open(src) as im:
+                    im.save(str(out_path), format="PNG")
+                return True
+            except Exception:
+                pass
+    # 2. Gemini-native box_2d [ymin, xmin, ymax, xmax]
+    box_2d = item.get("box_2d")
+    if isinstance(box_2d, list) and len(box_2d) == 4:
+        return _crop_box_2d_300dpi(doc, int(item["p"]), box_2d, out_path)
+    # 3. Legacy fallback b [x0, y0, x1, y1]
+    b = item.get("b")
+    if isinstance(b, list) and len(b) == 4:
+        x0, y0, x1, y1 = b
+        return _crop_box_2d_300dpi(doc, int(item["p"]), [y0, x0, y1, x1], out_path)
+    return False
+
+
+def _crop_looks_suspicious(img_path: Path) -> bool:
+    """Detect transposed/sliver crops (e.g. tall strips of body text from swapped X/Y coords)."""
+    if not img_path.is_file():
+        return True
+    try:
+        from PIL import Image
+
+        with Image.open(img_path) as im:
+            w, h = im.size
+    except Exception:
+        return True
+    if w < 24 or h < 24:
+        return True
+    if (h / max(1, w)) > 2.3:
+        return True
+    if (w / max(1, h)) > 6.0:
+        return True
+    return False
+
+
+def _rebox_suspicious_crop(
+    doc: fitz.Document,
+    router: GeminiRouter,
+    page_1idx: int,
+    q_text: str,
+    desc: str,
+    out_path: Path,
+    tmp_dir: Path,
+) -> bool:
+    """Re-locate a suspicious figure on its single PDF page using Gemini-native box_2d."""
+    if page_1idx < 1 or page_1idx > len(doc):
+        return False
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    page_png = tmp_dir / f"rebox_p{page_1idx:02d}.png"
+    try:
+        if not page_png.is_file():
+            doc[page_1idx - 1].get_pixmap(dpi=160).save(str(page_png))
+        prompt = (
+            "Locate the EXACT diagram/figure/circuit/graph/truth-table on this SINGLE PDF page for:\n"
+            f"Question: {q_text[:280]}\n"
+            f"Figure description: {desc}\n\n"
+            "Return STRICT JSON with Gemini-native `box_2d`: `[ymin, xmin, ymax, xmax]` in 0..1000 space "
+            "(TOP, LEFT, BOTTOM, RIGHT — Y FIRST!). Cover the COMPLETE figure + its labels without adjacent question text.\n"
+            '{"box_2d": [ymin, xmin, ymax, xmax]}'
+        )
+        raw = router.generate_json(prompt, [page_png], tier="strong", label=f"rebox_p{page_1idx}", max_tokens=256)
+        bb = raw.get("box_2d")
+        if isinstance(bb, list) and len(bb) == 4:
+            y0, x0, y1, x1 = [float(v) for v in bb]
+            if x1 > x0 and y1 > y0:
+                return _crop_box_2d_300dpi(doc, page_1idx, [y0, x0, y1, x1], out_path, pad=8.0)
+    except Exception:
+        return False
+    return False
 
 
 def _format_elapsed(seconds: float) -> str:
@@ -168,7 +258,7 @@ def _verify_and_fix_with_strong_ai(
             f"Non-contiguous topics: {non_contig}\n"
             f"Attached visual map (n, si count, si kinds, oi count, q snippet): {json.dumps(visual_map, ensure_ascii=False)}\n\n"
             "Inspect the attached PDF page(s) carefully and return STRICT JSON:\n"
-            "1. `insert_or_fix_qs`: complete objects for every missing Q# or bad-option Q# using exact printed text, 4 options, exact topic, and exact `si`/`oi` bbox (`p` 1-based, `b` [x0,y0,x1,y1] 0..1000, `k`: `svg` or `crop`).\n"
+            "1. `insert_or_fix_qs`: complete objects for every missing Q# or bad-option Q# using exact printed text, 4 options, exact topic, and exact `si`/`oi` using Gemini-native `box_2d` `[ymin, xmin, ymax, xmax]` (0..1000, Y FIRST, `p` 1-based, `k`: `svg` or `crop`).\n"
             "2. `ak`: answer key mapping for every missing AK Q# (`a/1→0, b/2→1, c/3→2, d/4→3`).\n"
             "3. `topic_ranges`: ONLY if any topic is missing/merged/non-contiguous, provide the exact printed topic ranges covering 1..max_q cleanly: `[{\"t\": \"<exact printed heading>\", \"s\": 1, \"e\": 10}]`.\n"
             "4. `checks`: confirm each of these 4 items using \"OK\" if completely accurate, or a short issue note listing offending Q#s:\n"
@@ -273,6 +363,7 @@ def _run_local_quality_checks(
                     missing_media.append(qn)
 
                 # Check duplicate identical image content reused across DIFFERENT questions
+                # and suspicious aspect ratios (e.g. tall text strips from bad bboxes)
                 for ref in all_refs:
                     s = str(ref or "").strip()
                     if not s:
@@ -284,6 +375,10 @@ def _run_local_quality_checks(
                         fp = out_dir / s
                         if fp.is_file():
                             digest = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+                            if _crop_looks_suspicious(fp):
+                                cur_pl = final.get("images_right_place", "OK")
+                                note = f"Bad crop ratio Q#: {qn}"
+                                final["images_right_place"] = note if cur_pl.upper() == "OK" else f"{cur_pl}; Q#{qn}"
                     if digest:
                         prev_q = hash_to_q.get(digest)
                         if prev_q is not None and prev_q != qn:
@@ -471,10 +566,12 @@ def run_ai_v2_pipeline(
         emit=emit,
     )
 
-    # Step 3: Local 300-DPI cropping for ALL tagged figures (both 'crop' and 'svg'!)
-    emit(f"✂️ [AI v2] Step 3/4: Cropping figures locally at {crop_dpi} DPI...")
+    # Step 3: Prefer MinerU real crops; else 300-DPI crop of Gemini-native box_2d + sanity re-box guard
+    emit(f"✂️ [AI v2] Step 3/4: Cropping figures (MinerU-first, {crop_dpi} DPI fallback + sanity check)...")
     svg_tasks: list[dict[str, Any]] = []
     crop_count = 0
+    reboxed_count = 0
+    rebox_tmp = work_dir / "_rebox_pngs"
     doc = fitz.open(pdf_path)
     try:
         for q in ordered_qs:
@@ -483,7 +580,10 @@ def run_ai_v2_pipeline(
             for idx, item in enumerate(q.get("si") or []):
                 fname = f"q{qn:03d}_s{idx}.png"
                 dest = imgs_dir / fname
-                if _crop_bbox_300dpi(doc, int(item["p"]), item["b"], dest):
+                if _save_visual_item_300dpi(doc, item, dest):
+                    if _crop_looks_suspicious(dest) and not item.get("img_path"):
+                        if _rebox_suspicious_crop(doc, router, int(item["p"]), q["q"], str(item.get("d") or "figure"), dest, rebox_tmp):
+                            reboxed_count += 1
                     crop_count += 1
                     rel = f"images/{fname}"
                     resolved_si.append(rel)
@@ -500,7 +600,10 @@ def run_ai_v2_pipeline(
                         continue
                     fname = f"q{qn:03d}_o{oi_idx}.png"
                     dest = imgs_dir / fname
-                    if _crop_bbox_300dpi(doc, int(item["p"]), item["b"], dest):
+                    if _save_visual_item_300dpi(doc, item, dest):
+                        if _crop_looks_suspicious(dest) and not item.get("img_path"):
+                            if _rebox_suspicious_crop(doc, router, int(item["p"]), q["q"], str(item.get("d") or f"Q.{qn} option {chr(97+oi_idx)}"), dest, rebox_tmp):
+                                reboxed_count += 1
                         crop_count += 1
                         resolved_oi.append(f"images/{fname}")
                         if item.get("k") == "svg":
@@ -512,6 +615,9 @@ def run_ai_v2_pipeline(
             q["_resolved_oi"] = resolved_oi
     finally:
         doc.close()
+        shutil.rmtree(rebox_tmp, ignore_errors=True)
+    if reboxed_count:
+        emit(f"🔁 Re-cropped {reboxed_count} suspicious image(s) using single-page Gemini box_2d.")
 
     # Step 4: Separate SVG pass (ONLY for k='svg' items; falls back to 300-DPI PNG on error!)
     svg_uris: dict[str, str] = {}
