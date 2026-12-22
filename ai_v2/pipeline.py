@@ -37,6 +37,11 @@ VISUAL_REF_RE = re.compile(
     r"shown below)\b",
     re.IGNORECASE,
 )
+TABLE_REF_RE = re.compile(
+    r"\b(truth table|match (?:the )?(?:column|list)|column\s*[-–]?\s*i\b|list\s*[-–]?\s*i\b|"
+    r"true\s*\(t\).{0,20}false\s*\(f\)|table\s+(?:shown|below|given))\b",
+    re.IGNORECASE,
+)
 
 
 def slugify(text: str) -> str:
@@ -186,6 +191,7 @@ def _verify_and_fix_with_strong_ai(
         "images_right_place": "OK",
         "required_media_present": "OK",
         "no_misplaced_images": "OK",
+        "tables_ok": "OK",
     }
     if not ordered_qs:
         return ordered_qs, ak_map, 0, checks
@@ -265,10 +271,11 @@ def _verify_and_fix_with_strong_ai(
             "   - `options_match`: all 4 options match printed PDF text/order correctly\n"
             "   - `images_right_place`: every image/SVG is inside its exact question or option slot\n"
             "   - `required_media_present`: every question that needs an image or SVG has one\n"
-            "   - `no_misplaced_images`: no image is misplaced/attached to a wrong question\n\n"
+            "   - `no_misplaced_images`: no image is misplaced/attached to a wrong question\n"
+            "   - `tables_ok`: all stem tables, option-matrix tables (like T/F rows), and per-option truth tables are converted to HTML `<table>`\n\n"
             "Return STRICT JSON ONLY:\n"
             '{"insert_or_fix_qs": [], "ak": {}, "topic_ranges": [], '
-            '"checks": {"options_match": "OK", "images_right_place": "OK", "required_media_present": "OK", "no_misplaced_images": "OK"}}'
+            '"checks": {"options_match": "OK", "images_right_place": "OK", "required_media_present": "OK", "no_misplaced_images": "OK", "tables_ok": "OK"}}'
         )
         raw = router.generate_json(prompt, pngs, tier="strong", label="verify_and_fix", max_tokens=8192)
     except Exception as exc:
@@ -319,7 +326,7 @@ def _verify_and_fix_with_strong_ai(
 
     raw_checks = raw.get("checks") or {}
     if isinstance(raw_checks, dict):
-        for ck in ("options_match", "images_right_place", "required_media_present", "no_misplaced_images"):
+        for ck in ("options_match", "images_right_place", "required_media_present", "no_misplaced_images", "tables_ok"):
             val = str(raw_checks.get(ck) or "").strip()
             if val:
                 checks[ck] = val
@@ -331,14 +338,20 @@ def _run_local_quality_checks(
     quizzy_json: dict[str, Any],
     out_dir: Path,
     ai_checks: dict[str, str],
-) -> dict[str, str]:
-    """Combine deterministic local checks with strong-AI audit checks."""
+) -> tuple[dict[str, str], list[int], list[int]]:
+    """Combine deterministic local checks with strong-AI audit checks.
+
+    Returns (final_checks, stem_table_qnums, opt_table_qnums).
+    """
     import hashlib
 
     final = dict(ai_checks)
     bad_opts: list[int] = []
     missing_media: list[int] = []
+    missing_tables: list[int] = []
     dup_img_qs: list[int] = []
+    stem_table_qnums: list[int] = []
+    opt_table_qnums: list[int] = []
     hash_to_q: dict[str, int] = {}
 
     for ch in quizzy_json.get("chapters") or []:
@@ -347,6 +360,13 @@ def _run_local_quality_checks(
                 qn = int(q.get("originalNumber") or 0)
                 opts = q.get("options") or []
                 opt_imgs = q.get("optionImages") or []
+                stem_txt = str(q.get("question") or "")
+                has_stem_tbl = "<table" in stem_txt.lower()
+                has_opt_tbl = any("<table" in str(o or "").lower() for o in opts)
+                if has_stem_tbl:
+                    stem_table_qnums.append(qn)
+                if has_opt_tbl:
+                    opt_table_qnums.append(qn)
                 if len(opts) != 4:
                     bad_opts.append(qn)
                 else:
@@ -358,9 +378,10 @@ def _run_local_quality_checks(
 
                 stem_imgs = ([q["image_url"]] if q.get("image_url") else []) + list(q.get("images") or [])
                 all_refs = stem_imgs + [x for x in opt_imgs if x]
-                stem_txt = str(q.get("question") or "")
                 if not all_refs and VISUAL_REF_RE.search(stem_txt):
                     missing_media.append(qn)
+                if not has_stem_tbl and not has_opt_tbl and not opt_imgs and TABLE_REF_RE.search(stem_txt):
+                    missing_tables.append(qn)
 
                 # Check duplicate identical image content reused across DIFFERENT questions
                 # and suspicious aspect ratios (e.g. tall text strips from bad bboxes)
@@ -395,7 +416,8 @@ def _run_local_quality_checks(
     _merge("options_match", bad_opts, "Issue Q#")
     _merge("required_media_present", missing_media, "Missing Q#")
     _merge("no_misplaced_images", dup_img_qs, "Dup img Q#")
-    return final
+    _merge("tables_ok", missing_tables, "No table Q#")
+    return final, sorted(set(stem_table_qnums)), sorted(set(opt_table_qnums))
 
 
 def _build_rich_table_html(
@@ -407,6 +429,8 @@ def _build_rich_table_html(
     topic_count: int,
     svg_qnums: list[int],
     crop_qnums: list[int],
+    table_qnums: list[int],
+    opt_table_qnums: list[int],
     checks: dict[str, str],
     usage_line: str,
 ) -> str:
@@ -424,6 +448,8 @@ def _build_rich_table_html(
         ("Total Topics", str(topic_count), "OK"),
         ("SVG Qs", str(len(svg_qnums)), _fmt_qlist(svg_qnums)),
         ("Real Image Qs", str(len(crop_qnums)), _fmt_qlist(crop_qnums)),
+        ("Table Qs (Stem)", str(len(table_qnums)), _fmt_qlist(table_qnums)),
+        ("Table Qs (Options)", str(len(opt_table_qnums)), _fmt_qlist(opt_table_qnums)),
     ]
     if missing_qs:
         rows.append(("Missing Q#", str(len(missing_qs)), _fmt_qlist(missing_qs)))
@@ -435,6 +461,7 @@ def _build_rich_table_html(
         ("Images Right Place", "images_right_place"),
         ("Req. Image & SVG", "required_media_present"),
         ("No Misplaced Img", "no_misplaced_images"),
+        ("Tables Converted", "tables_ok"),
     ):
         st, detail = _c_status(checks.get(key, "OK"))
         rows.append((label, st, detail))
@@ -752,7 +779,7 @@ def run_ai_v2_pipeline(
     elapsed_s = time.time() - t0
     gc.collect()
 
-    final_checks = _run_local_quality_checks(quizzy_json, out_dir, ai_checks)
+    final_checks, table_qnums, opt_table_qnums = _run_local_quality_checks(quizzy_json, out_dir, ai_checks)
 
     svg_qnums = sorted(svg_qnums_set)
     crop_qnums = sorted(crop_qnums_set)
@@ -765,6 +792,8 @@ def run_ai_v2_pipeline(
         topic_count=len(topic_order),
         svg_qnums=svg_qnums,
         crop_qnums=crop_qnums,
+        table_qnums=table_qnums,
+        opt_table_qnums=opt_table_qnums,
         checks=final_checks,
         usage_line=router.format_usage_line() + (f" | auto-fixes: {verify_fixes}" if verify_fixes else ""),
     )
@@ -781,6 +810,8 @@ def run_ai_v2_pipeline(
         "topics": topic_order,
         "svg_qnums": svg_qnums,
         "crop_qnums": crop_qnums,
+        "table_qnums": table_qnums,
+        "opt_table_qnums": opt_table_qnums,
         "missing_q_nums": missing_q_nums,
         "missing_ak": missing_ak,
         "checks": final_checks,
@@ -793,7 +824,9 @@ def run_ai_v2_pipeline(
         "compact_summary": (
             f"✅ {chapter_title} | Qs: {len(ordered_qs)} | Topics: {len(topic_order)} | "
             f"SVG Qs: {len(svg_qnums)} | Real Image Qs: {len(crop_qnums)} | "
+            f"Tables: {len(table_qnums)} stem / {len(opt_table_qnums)} opt | "
             f"Opts: {final_checks['options_match']} | Place: {final_checks['images_right_place']} | "
-            f"ReqMedia: {final_checks['required_media_present']} | NoMisplaced: {final_checks['no_misplaced_images']}"
+            f"ReqMedia: {final_checks['required_media_present']} | NoMisplaced: {final_checks['no_misplaced_images']} | "
+            f"TablesOK: {final_checks['tables_ok']}"
         ),
     }
