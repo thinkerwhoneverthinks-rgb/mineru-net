@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import re
+import secrets
 from pathlib import Path
 
 
@@ -26,12 +30,6 @@ SELECTABLE_CROPPERS: list[tuple[str, str]] = [
     ("none", "Off (MinerU + Gemini only)"),
     ("old_allen", "Old Allen Cropper"),
     ("new_allen", "New Allen Cropper"),
-]
-
-SELECTABLE_PROVIDERS: list[tuple[str, str]] = [
-    ("auto", "Auto (OpenRouter → Gemini)"),
-    ("openrouter", "OpenRouter only"),
-    ("gemini", "Gemini only"),
 ]
 
 
@@ -73,27 +71,92 @@ def parse_cropper_from_text(text: str | None) -> str | None:
     return None
 
 
+ENCRYPTED_KEY_PREFIX = "MIN_KEY_V1:"
+
+
+def parse_api_keys(raw: str | None) -> list[str]:
+    """Split comma-separated API keys and deduplicate while preserving order."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in (raw or "").split(","):
+        k = part.strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def mask_api_key(key: str) -> str:
+    s = (key or "").strip()
+    if len(s) <= 8:
+        return "****"
+    return f"{s[:4]}…{s[-4:]}"
+
+
+def _derive_enc_mac_keys(secret: str) -> tuple[bytes, bytes]:
+    seed = (secret or "").encode("utf-8")
+    enc_key = hashlib.sha256(seed + b":minerunet-enc-v1").digest()
+    mac_key = hashlib.sha256(seed + b":minerunet-mac-v1").digest()
+    return enc_key, mac_key
+
+
+def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def encrypt_api_key(plaintext: str, secret: str) -> str:
+    """Encrypt API key(s) using pure-stdlib SHA-256 stream cipher + HMAC-SHA256 tag."""
+    raw = (plaintext or "").encode("utf-8")
+    enc_key, mac_key = _derive_enc_mac_keys(secret)
+    nonce = secrets.token_bytes(16)
+    ks = _keystream(enc_key, nonce, len(raw))
+    ct = bytes(a ^ b for a, b in zip(raw, ks))
+    tag = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()[:16]
+    return ENCRYPTED_KEY_PREFIX + base64.urlsafe_b64encode(nonce + tag + ct).decode("ascii")
+
+
+def decrypt_api_key(token: str, secret: str) -> str | None:
+    """Decrypt and verify a `MIN_KEY_V1:` token; returns None if invalid or tampered."""
+    s = (token or "").strip()
+    if ENCRYPTED_KEY_PREFIX not in s:
+        return None
+    m = re.search(rf"{re.escape(ENCRYPTED_KEY_PREFIX)}([A-Za-z0-9_\-=]+)", s)
+    if not m:
+        return None
+    try:
+        blob = base64.urlsafe_b64decode(m.group(1).encode("ascii"))
+    except Exception:
+        return None
+    if len(blob) < 32:
+        return None
+    nonce, tag, ct = blob[:16], blob[16:32], blob[32:]
+    enc_key, mac_key = _derive_enc_mac_keys(secret)
+    expected = hmac.new(mac_key, nonce + ct, hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(tag, expected):
+        return None
+    ks = _keystream(enc_key, nonce, len(ct))
+    try:
+        return bytes(a ^ b for a, b in zip(ct, ks)).decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+def parse_owner_user_ids() -> set[int]:
+    """Read OWNER_USER_IDS and/or OWNER_USER_ID (comma-separated ints) from env."""
+    raw = ",".join(
+        p for p in (os.environ.get("OWNER_USER_IDS") or "", os.environ.get("OWNER_USER_ID") or "") if p.strip()
+    )
+    return {int(p.strip()) for p in raw.split(",") if p.strip().isdigit()}
+
+
 def cropper_label(key: str) -> str:
     for k, label in SELECTABLE_CROPPERS:
-        if k == key:
-            return label
-    return key
-
-
-def parse_provider_from_text(text: str | None) -> str | None:
-    """Parse AI provider override ('openrouter', 'gemini', 'auto') from command text."""
-    low = (text or "").strip().lower().replace("_", "").replace("-", "").replace(" ", "")
-    if low in ("openrouter", "or"):
-        return "openrouter"
-    if low in ("gemini", "google"):
-        return "gemini"
-    if low in ("auto", "both"):
-        return "auto"
-    return None
-
-
-def provider_label(key: str) -> str:
-    for k, label in SELECTABLE_PROVIDERS:
         if k == key:
             return label
     return key

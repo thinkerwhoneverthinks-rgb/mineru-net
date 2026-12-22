@@ -15,7 +15,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ai_v2.pipeline import run_ai_v2_pipeline
-from telegram_bot.constants import load_dotenv_light
+from telegram_bot.constants import load_dotenv_light, parse_api_keys
 
 
 def derive_chapter_title_from_pdf(pdf_path: Path) -> str:
@@ -44,13 +44,14 @@ def main() -> int:
     parser.add_argument("--status-file", default=None, help="Optional live status text file.")
     parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
     parser.add_argument("--cropper", default="none", choices=["none", "old_allen", "new_allen"], help="Optional Allen full-cropper for >1 real-image Qs.")
-    parser.add_argument("--provider", default="auto", choices=["auto", "openrouter", "gemini"], help="AI provider override.")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
     status_p = Path(args.status_file) if args.status_file else None
     pdf_p = Path(args.pdf_path)
     chapter_title = (args.chapter or "").strip() or derive_chapter_title_from_pdf(pdf_p)
+    user_api_keys = parse_api_keys(os.environ.get("USER_GEMINI_API_KEYS"))
+    allow_env_keys = os.environ.get("ALLOW_ENV_GEMINI_KEYS", "1").strip() != "0"
 
     try:
         res = run_ai_v2_pipeline(
@@ -61,7 +62,8 @@ def main() -> int:
             pages_per_batch=int(os.environ.get("AI_V2_PAGES_PER_BATCH", "3")),
             crop_dpi=int(os.environ.get("AI_V2_CROP_DPI", "300")),
             cropper_key=args.cropper,
-            provider_override=args.provider,
+            api_keys=user_api_keys or None,
+            allow_env_keys=allow_env_keys,
         )
     except Exception as exc:
         traceback.print_exc()

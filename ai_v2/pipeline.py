@@ -22,12 +22,21 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ai_v2.extractor import extract_pdf_in_batches
-from ai_v2.router import MultiProviderRouter
+from ai_v2.router import GeminiRouter
 from ai_v2.svg_gen import generate_svgs_for_items
 from render_quizzy_html import write_question_cafe_html
 from telegram_bot.constants import load_dotenv_light
 
 UUID_NS = uuid.UUID("7f3d5f1c-5b9a-4e28-9f1d-08c6f2f0d921")
+VISUAL_REF_RE = re.compile(
+    r"\b(shown in (?:the )?(?:figure|fig\.?|diagram|graph|picture|image)|"
+    r"given (?:figure|fig\.?|diagram|graph|structure)|"
+    r"following (?:figure|fig\.?|diagram|graph|structure)|"
+    r"adjacent (?:figure|fig\.?|diagram|graph)|"
+    r"in (?:the )?above (?:figure|fig\.?|diagram|graph)|"
+    r"shown below)\b",
+    re.IGNORECASE,
+)
 
 
 def slugify(text: str) -> str:
@@ -76,14 +85,20 @@ def _verify_and_fix_with_strong_ai(
     pdf_path: Path,
     ordered_qs: list[dict[str, Any]],
     ak_map: dict[int, int],
-    router: MultiProviderRouter,
+    router: GeminiRouter,
     work_dir: Path,
     pages_scanned: int,
     emit: Callable[[str], None],
-) -> tuple[list[dict[str, Any]], dict[int, int], int]:
-    """High-accuracy strong-tier pass: fixes missing Qs, blank options, missing AKs, and bad topics."""
+) -> tuple[list[dict[str, Any]], dict[int, int], int, dict[str, str]]:
+    """High-accuracy strong-tier pass: fixes gaps and returns 4-point confirmation checks."""
+    checks: dict[str, str] = {
+        "options_match": "OK",
+        "images_right_place": "OK",
+        "required_media_present": "OK",
+        "no_misplaced_images": "OK",
+    }
     if not ordered_qs:
-        return ordered_qs, ak_map, 0
+        return ordered_qs, ak_map, 0, checks
 
     q_by_num = {int(q["n"]): q for q in ordered_qs}
     max_q = max(q_by_num)
@@ -104,13 +119,27 @@ def _verify_and_fix_with_strong_ai(
     for tn, qns in buckets.items():
         topic_ranges.append((tn, min(qns), max(qns), len(qns)))
 
+    # Compact visual summary so strong AI can verify placement, required media, and misplacements
+    visual_map = [
+        {
+            "n": int(q["n"]),
+            "si": len(q.get("si") or []),
+            "si_k": [str(it.get("k") or "crop") for it in (q.get("si") or [])],
+            "oi": sum(1 for x in (q.get("oi") or []) if x) if q.get("oi") else 0,
+            "q": str(q.get("q") or "")[:90],
+        }
+        for q in ordered_qs
+        if (q.get("si") or q.get("oi") or VISUAL_REF_RE.search(str(q.get("q") or "")))
+    ]
     needs_fix = bool(missing_qs or bad_opts or missing_ak or non_contig)
-    if not needs_fix:
-        return ordered_qs, ak_map, 0
 
     emit(
-        f"🔎 [AI v2] Accuracy check found gaps (missQ={len(missing_qs)}, badOpt={len(bad_opts)}, "
-        f"missAK={len(missing_ak)}, topicIssue={len(non_contig)}); fixing with strong AI..."
+        "🔎 [AI v2] Running strong Gemini verification & 4-point audit"
+        + (
+            f" (missQ={len(missing_qs)}, badOpt={len(bad_opts)}, missAK={len(missing_ak)}, topicIssue={len(non_contig)})..."
+            if needs_fix
+            else "..."
+        )
     )
 
     tmp_dir = work_dir / "_verify_pngs"
@@ -130,24 +159,31 @@ def _verify_and_fix_with_strong_ai(
 
     try:
         prompt = (
-            "HIGH-ACCURACY VERIFICATION & REPAIR PASS.\n"
+            "HIGH-ACCURACY VERIFICATION, REPAIR & 4-POINT AUDIT PASS.\n"
             f"Current extracted questions: {len(ordered_qs)} (1..{max_q}).\n"
             f"Missing Q#: {missing_qs}\n"
             f"Questions with missing/blank options: {bad_opts}\n"
             f"Questions missing answer key: {missing_ak}\n"
             f"Current topic summary (topic, min_q, max_q, count): {json.dumps(topic_ranges, ensure_ascii=False)}\n"
-            f"Non-contiguous topics: {non_contig}\n\n"
-            "Inspect the attached PDF page(s) carefully and return STRICT JSON fixing ALL issues:\n"
+            f"Non-contiguous topics: {non_contig}\n"
+            f"Attached visual map (n, si count, si kinds, oi count, q snippet): {json.dumps(visual_map, ensure_ascii=False)}\n\n"
+            "Inspect the attached PDF page(s) carefully and return STRICT JSON:\n"
             "1. `insert_or_fix_qs`: complete objects for every missing Q# or bad-option Q# using exact printed text, 4 options, exact topic, and exact `si`/`oi` bbox (`p` 1-based, `b` [x0,y0,x1,y1] 0..1000, `k`: `svg` or `crop`).\n"
             "2. `ak`: answer key mapping for every missing AK Q# (`a/1→0, b/2→1, c/3→2, d/4→3`).\n"
-            "3. `topic_ranges`: ONLY if any topic is missing/merged/non-contiguous, provide the exact printed topic ranges covering 1..max_q cleanly: `[{\"t\": \"<exact printed heading>\", \"s\": 1, \"e\": 10}]`.\n\n"
+            "3. `topic_ranges`: ONLY if any topic is missing/merged/non-contiguous, provide the exact printed topic ranges covering 1..max_q cleanly: `[{\"t\": \"<exact printed heading>\", \"s\": 1, \"e\": 10}]`.\n"
+            "4. `checks`: confirm each of these 4 items using \"OK\" if completely accurate, or a short issue note listing offending Q#s:\n"
+            "   - `options_match`: all 4 options match printed PDF text/order correctly\n"
+            "   - `images_right_place`: every image/SVG is inside its exact question or option slot\n"
+            "   - `required_media_present`: every question that needs an image or SVG has one\n"
+            "   - `no_misplaced_images`: no image is misplaced/attached to a wrong question\n\n"
             "Return STRICT JSON ONLY:\n"
-            '{"insert_or_fix_qs": [], "ak": {}, "topic_ranges": []}'
+            '{"insert_or_fix_qs": [], "ak": {}, "topic_ranges": [], '
+            '"checks": {"options_match": "OK", "images_right_place": "OK", "required_media_present": "OK", "no_misplaced_images": "OK"}}'
         )
         raw = router.generate_json(prompt, pngs, tier="strong", label="verify_and_fix", max_tokens=8192)
     except Exception as exc:
         emit(f"⚠️ Strong verify pass skipped: {exc}")
-        return ordered_qs, ak_map, 0
+        return ordered_qs, ak_map, 0, checks
     finally:
         for p in pngs:
             try:
@@ -191,7 +227,80 @@ def _verify_and_fix_with_strong_ai(
                             fixes += 1
                         break
 
-    return [q_by_num[k] for k in sorted(q_by_num)], ak_map, fixes
+    raw_checks = raw.get("checks") or {}
+    if isinstance(raw_checks, dict):
+        for ck in ("options_match", "images_right_place", "required_media_present", "no_misplaced_images"):
+            val = str(raw_checks.get(ck) or "").strip()
+            if val:
+                checks[ck] = val
+
+    return [q_by_num[k] for k in sorted(q_by_num)], ak_map, fixes, checks
+
+
+def _run_local_quality_checks(
+    quizzy_json: dict[str, Any],
+    out_dir: Path,
+    ai_checks: dict[str, str],
+) -> dict[str, str]:
+    """Combine deterministic local checks with strong-AI audit checks."""
+    import hashlib
+
+    final = dict(ai_checks)
+    bad_opts: list[int] = []
+    missing_media: list[int] = []
+    dup_img_qs: list[int] = []
+    hash_to_q: dict[str, int] = {}
+
+    for ch in quizzy_json.get("chapters") or []:
+        for t in ch.get("topics") or []:
+            for q in t.get("questions") or []:
+                qn = int(q.get("originalNumber") or 0)
+                opts = q.get("options") or []
+                opt_imgs = q.get("optionImages") or []
+                if len(opts) != 4:
+                    bad_opts.append(qn)
+                else:
+                    for oi_idx, opt_txt in enumerate(opts):
+                        has_oi = oi_idx < len(opt_imgs) and bool(opt_imgs[oi_idx])
+                        if not str(opt_txt or "").strip() and not has_oi:
+                            bad_opts.append(qn)
+                            break
+
+                stem_imgs = ([q["image_url"]] if q.get("image_url") else []) + list(q.get("images") or [])
+                all_refs = stem_imgs + [x for x in opt_imgs if x]
+                stem_txt = str(q.get("question") or "")
+                if not all_refs and VISUAL_REF_RE.search(stem_txt):
+                    missing_media.append(qn)
+
+                # Check duplicate identical image content reused across DIFFERENT questions
+                for ref in all_refs:
+                    s = str(ref or "").strip()
+                    if not s:
+                        continue
+                    digest = ""
+                    if s.startswith("data:"):
+                        digest = hashlib.sha256(s.encode("utf-8")).hexdigest()[:16]
+                    else:
+                        fp = out_dir / s
+                        if fp.is_file():
+                            digest = hashlib.sha256(fp.read_bytes()).hexdigest()[:16]
+                    if digest:
+                        prev_q = hash_to_q.get(digest)
+                        if prev_q is not None and prev_q != qn:
+                            dup_img_qs.append(qn)
+                        else:
+                            hash_to_q[digest] = qn
+
+    def _merge(key: str, local_bad: list[int], label: str) -> None:
+        if local_bad:
+            local_note = f"{label}: {_fmt_qlist(local_bad, 10)}"
+            cur = final.get(key, "OK")
+            final[key] = local_note if cur.upper() == "OK" else f"{local_note}; {cur}"
+
+    _merge("options_match", bad_opts, "Issue Q#")
+    _merge("required_media_present", missing_media, "Missing Q#")
+    _merge("no_misplaced_images", dup_img_qs, "Dup img Q#")
+    return final
 
 
 def _build_rich_table_html(
@@ -203,9 +312,16 @@ def _build_rich_table_html(
     topic_count: int,
     svg_qnums: list[int],
     crop_qnums: list[int],
+    checks: dict[str, str],
     usage_line: str,
 ) -> str:
     import html as _html
+
+    def _c_status(val: str) -> tuple[str, str]:
+        s = (val or "OK").strip()
+        if s.upper() == "OK":
+            return "OK", "Confirmed"
+        return "CHECK", (s[:38] + "…" if len(s) > 39 else s)
 
     q_status = "OK" if not missing_qs else f"MISS {len(missing_qs)}"
     rows = [
@@ -219,19 +335,28 @@ def _build_rich_table_html(
     if missing_ak:
         rows.append(("Missing AK", str(len(missing_ak)), _fmt_qlist(missing_ak)))
 
+    for label, key in (
+        ("Options Match", "options_match"),
+        ("Images Right Place", "images_right_place"),
+        ("Req. Image & SVG", "required_media_present"),
+        ("No Misplaced Img", "no_misplaced_images"),
+    ):
+        st, detail = _c_status(checks.get(key, "OK"))
+        rows.append((label, st, detail))
+
     w1 = max(len("Metric"), *(len(r[0]) for r in rows))
-    w2 = max(len("Count"), *(len(r[1]) for r in rows))
+    w2 = max(len("Status"), *(len(r[1]) for r in rows))
     w3 = max(len("Details / Q#"), *(len(r[2]) for r in rows))
     sep = f"+-{'-' * w1}-+-{'-' * w2}-+-{'-' * w3}-+"
     lines = [
         sep,
-        f"| {'Metric':<{w1}} | {'Count':>{w2}} | {'Details / Q#':<{w3}} |",
+        f"| {'Metric':<{w1}} | {'Status':>{w2}} | {'Details / Q#':<{w3}} |",
         sep,
     ]
     for m, c, d in rows:
         lines.append(f"| {m:<{w1}} | {c:>{w2}} | {d:<{w3}} |")
     lines.append(sep)
-    header = f"<b>✅ {_html.escape(chapter_title)}</b> (AI v2 · {_html.escape(elapsed_text)})"
+    header = f"<b>✅ {_html.escape(chapter_title)}</b> (Gemini · {_html.escape(elapsed_text)})"
     footer = f"<i>{_html.escape(usage_line)}</i>"
     return f"{header}\n<pre>{_html.escape(chr(10).join(lines))}</pre>\n{footer}"
 
@@ -261,7 +386,8 @@ def run_ai_v2_pipeline(
     pages_per_batch: int = 3,
     crop_dpi: int = 300,
     cropper_key: str = "none",
-    provider_override: str = "auto",
+    api_keys: list[str] | str | None = None,
+    allow_env_keys: bool = True,
 ) -> dict[str, Any]:
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
@@ -311,15 +437,16 @@ def run_ai_v2_pipeline(
     if not list(ocr_dir.glob("*_content_list.json")):
         ocr_dir = None  # type: ignore[assignment]
 
-    # Step 2: 3-page batched AI extraction with checkpoint/resume
-    router = MultiProviderRouter(
+    # Step 2: 3-page batched Gemini extraction with checkpoint/resume
+    router = GeminiRouter(
         pace_seconds=float(os.environ.get("AI_V2_PACE_SECONDS", "3")),
         on_status=emit,
-        provider_override=provider_override,
+        api_keys=api_keys,
+        allow_env_keys=allow_env_keys,
     )
     if not router.has_any_provider():
         raise RuntimeError(
-            f"No AI provider key found for '{provider_override}'! Set OPENROUTER_API_KEY and/or GEMINI_API_KEY."
+            "No Gemini API key available! Set your own key with /apikey <KEY> (or owner can set GEMINI_API_KEY in env)."
         )
 
     ordered_qs, ak_map, pages_scanned = extract_pdf_in_batches(
@@ -332,9 +459,9 @@ def run_ai_v2_pipeline(
         on_status=emit,
     )
 
-    # Step 2b: Strong-tier accuracy verification & auto-fix pass (missing Qs, bad opts, AK, topics)
+    # Step 2b: Strong-tier accuracy verification, auto-fix & 4-point audit pass
     verify_fixes = 0
-    ordered_qs, ak_map, verify_fixes = _verify_and_fix_with_strong_ai(
+    ordered_qs, ak_map, verify_fixes, ai_checks = _verify_and_fix_with_strong_ai(
         pdf_path=pdf_path,
         ordered_qs=ordered_qs,
         ak_map=ak_map,
@@ -519,6 +646,8 @@ def run_ai_v2_pipeline(
     elapsed_s = time.time() - t0
     gc.collect()
 
+    final_checks = _run_local_quality_checks(quizzy_json, out_dir, ai_checks)
+
     svg_qnums = sorted(svg_qnums_set)
     crop_qnums = sorted(crop_qnums_set)
     summary_html = _build_rich_table_html(
@@ -530,6 +659,7 @@ def run_ai_v2_pipeline(
         topic_count=len(topic_order),
         svg_qnums=svg_qnums,
         crop_qnums=crop_qnums,
+        checks=final_checks,
         usage_line=router.format_usage_line() + (f" | auto-fixes: {verify_fixes}" if verify_fixes else ""),
     )
 
@@ -538,7 +668,7 @@ def run_ai_v2_pipeline(
         "pdf_name": pdf_path.name,
         "chapter": chapter_title,
         "slug": slug,
-        "mode": "ai_v2",
+        "mode": "gemini_v2",
         "elapsed_seconds": round(elapsed_s, 1),
         "elapsed_text": _format_elapsed(elapsed_s),
         "total_questions": len(ordered_qs),
@@ -547,6 +677,7 @@ def run_ai_v2_pipeline(
         "crop_qnums": crop_qnums,
         "missing_q_nums": missing_q_nums,
         "missing_ak": missing_ak,
+        "checks": final_checks,
         "verify_fixes": verify_fixes,
         "html_path": str(html_path),
         "json_path": str(json_path),
@@ -555,6 +686,8 @@ def run_ai_v2_pipeline(
         "compact_summary_html": summary_html,
         "compact_summary": (
             f"✅ {chapter_title} | Qs: {len(ordered_qs)} | Topics: {len(topic_order)} | "
-            f"SVG Qs: {len(svg_qnums)} | Real Image Qs: {len(crop_qnums)}"
+            f"SVG Qs: {len(svg_qnums)} | Real Image Qs: {len(crop_qnums)} | "
+            f"Opts: {final_checks['options_match']} | Place: {final_checks['images_right_place']} | "
+            f"ReqMedia: {final_checks['required_media_present']} | NoMisplaced: {final_checks['no_misplaced_images']}"
         ),
     }

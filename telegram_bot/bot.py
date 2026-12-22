@@ -1,12 +1,12 @@
-"""Lean Telegram bot powered purely by MinerU draft + AI v2 (OpenRouter + Gemini).
+"""Lean Telegram bot powered by MinerU draft + Gemini AI v2 (multi-key + encrypted /apikey pin).
 
 Features:
 - Sequential asyncio.Queue: upload multiple PDFs -> finishes each completely and sends
-  its `.zip`, standalone `.html`, and a compact summary.
+  its `.zip`, standalone `.html`, and a compact summary with 4-point confirmation checks.
 - Runs each PDF inside an isolated subprocess (`worker.py`) for Render Free (512 MB) safety.
 - Webhook mode on Render (`RENDER_EXTERNAL_URL` auto-detected) + `/health` HTTP server;
   polling mode automatically when running locally.
-- Commands: `/start`, `/help`, `/queue`, `/cancel`.
+- Commands: `/start`, `/apikey`, `/crop`, `/queue`, `/cancel`, `/help`.
 """
 
 from __future__ import annotations
@@ -38,13 +38,16 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from telegram_bot.constants import (
+    ENCRYPTED_KEY_PREFIX,
     SELECTABLE_CROPPERS,
-    SELECTABLE_PROVIDERS,
     cropper_label,
+    decrypt_api_key,
+    encrypt_api_key,
     load_dotenv_light,
+    mask_api_key,
+    parse_api_keys,
     parse_cropper_from_text,
-    parse_provider_from_text,
-    provider_label,
+    parse_owner_user_ids,
 )
 
 load_dotenv_light(ROOT_DIR / ".env")
@@ -66,16 +69,50 @@ def _is_authorized(update: Update) -> bool:
     return uid in allowed
 
 
+def _is_owner(user_id: int | None) -> bool:
+    owners = parse_owner_user_ids()
+    if not owners:
+        # Backward-compatible until OWNER_USER_ID / OWNER_USER_IDS is configured in env
+        return True
+    return user_id in owners
+
+
+def _env_gemini_keys() -> list[str]:
+    return parse_api_keys(
+        ",".join(p for p in (os.environ.get("GEMINI_API_KEY") or "", os.environ.get("GOOGLE_API_KEY") or "") if p.strip())
+    )
+
+
+def _encryption_secret() -> str:
+    return (os.environ.get("APIKEY_ENCRYPTION_SECRET") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+
+
+async def _load_pinned_user_keys(bot: Any, chat_id: int) -> tuple[list[str], Any]:
+    """Return (decrypted_keys, pinned_message_obj_if_ours)."""
+    try:
+        chat = await bot.get_chat(chat_id)
+    except Exception:
+        return [], None
+    pin = getattr(chat, "pinned_message", None)
+    text = (getattr(pin, "text", None) or getattr(pin, "caption", None) or "") if pin else ""
+    if ENCRYPTED_KEY_PREFIX not in text:
+        return [], None
+    decrypted = decrypt_api_key(text, _encryption_secret())
+    if not decrypted:
+        return [], pin
+    return parse_api_keys(decrypted), pin
+
+
 @dataclass
 class PdfJob:
     job_id: str
     chat_id: int
+    user_id: int | None
     file_id: str
     file_name: str
     status_message_id: int
     chapter_override: str | None = None
     cropper: str = "none"
-    provider: str = "auto"
     cancelled: bool = False
 
 
@@ -86,14 +123,10 @@ class BotState:
         self.active_proc: asyncio.subprocess.Process | None = None
         self.pending_jobs: list[PdfJob] = []
         self.user_croppers: dict[int, str] = {}
-        self.user_providers: dict[int, str] = {}
         self.worker_task: asyncio.Task[None] | None = None
 
     def get_cropper(self, chat_id: int) -> str:
         return self.user_croppers.get(chat_id, "none")
-
-    def get_provider(self, chat_id: int) -> str:
-        return self.user_providers.get(chat_id, "auto")
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -150,56 +183,119 @@ async def _send_doc(bot: Any, chat_id: int, file_path: Path, caption: str) -> No
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
-    cur_crop = STATE.get_cropper(update.effective_chat.id)
-    cur_prov = STATE.get_provider(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id if update.effective_user else None
+    cur_crop = STATE.get_cropper(chat_id)
+    pinned_keys, _pin = await _load_pinned_user_keys(context.bot, chat_id)
+    if pinned_keys:
+        key_status = f"Pinned ({len(pinned_keys)} key{'s' if len(pinned_keys) != 1 else ''})"
+    elif _is_owner(uid) and _env_gemini_keys():
+        key_status = f"Owner env ({len(_env_gemini_keys())} key{'s' if len(_env_gemini_keys()) != 1 else ''})"
+    else:
+        key_status = "Not set — use `/apikey YOUR_KEY`"
     await update.message.reply_text(
-        "👋 *Minerunet AI v2 Bot*\n\n"
-        f"AI Provider: *{provider_label(cur_prov)}*\n"
+        "👋 *Minerunet Gemini Bot*\n\n"
+        f"Gemini API key: *{key_status}*\n"
         f"Allen full-cropper: *{cropper_label(cur_crop)}*\n"
         "Send any PDF (add a caption to set a custom chapter name, or include `old allen` / `new allen`).\n"
-        "• Pipeline: MinerU draft → 3-page AI batches (OpenRouter / Gemini) → strong verify → 300 DPI crops + SVGs → HTML + ZIP\n"
-        "• Commands: `/provider`, `/crop`, `/queue`, `/cancel`, `/help`",
+        "• Pipeline: MinerU draft → 3-page Gemini batches → strong verify & 4-point audit → 300 DPI crops + SVGs → HTML + ZIP\n"
+        "• Commands: `/apikey`, `/crop`, `/queue`, `/cancel`, `/help`",
         parse_mode="Markdown",
     )
 
 
-async def cmd_provider(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
+async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
         return
     chat_id = update.effective_chat.id
-    if context.args:
-        parsed = parse_provider_from_text(" ".join(context.args))
-        if parsed is not None:
-            STATE.user_providers[chat_id] = parsed
-            await update.message.reply_text(
-                f"✅ AI Provider set to *{provider_label(parsed)}*.",
-                parse_mode="Markdown",
-            )
-            return
-    cur = STATE.get_provider(chat_id)
-    rows = [
-        [InlineKeyboardButton(f"{'✅ ' if k == cur else ''}{label}", callback_data=f"prov:{k}")]
-        for k, label in SELECTABLE_PROVIDERS
-    ]
-    await update.message.reply_text(
-        "Choose which AI provider to use for extraction, verification & SVGs:\n"
-        f"Current: *{provider_label(cur)}*",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(rows),
+    uid = update.effective_user.id if update.effective_user else None
+    raw_arg = " ".join(context.args).strip() if context.args else ""
+
+    if not raw_arg:
+        pinned_keys, _pin = await _load_pinned_user_keys(context.bot, chat_id)
+        lines: list[str] = ["🔑 *Gemini API Key Status*"]
+        if pinned_keys:
+            masked = ", ".join(f"`{mask_api_key(k)}`" for k in pinned_keys)
+            lines.append(f"• Saved (encrypted pin): {masked}")
+        else:
+            lines.append("• Saved (encrypted pin): None")
+        if _is_owner(uid):
+            ek = _env_gemini_keys()
+            lines.append(f"• Owner env keys: {len(ek)} configured")
+        lines.append("\nTo set (supports comma-separated multiple keys):\n`/apikey YOUR_GEMINI_KEY`")
+        lines.append("To remove saved pin:\n`/apikey clear`")
+        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        return
+
+    # Always delete user's message with plaintext key immediately
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    if raw_arg.lower() in ("clear", "delete", "remove", "reset"):
+        _keys, pin = await _load_pinned_user_keys(context.bot, chat_id)
+        if pin is not None:
+            try:
+                await context.bot.unpin_chat_message(chat_id=chat_id, message_id=pin.message_id)
+            except Exception:
+                pass
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=pin.message_id)
+            except Exception:
+                pass
+            await context.bot.send_message(chat_id=chat_id, text="🗑️ Removed your encrypted Gemini API key pin.")
+        else:
+            await context.bot.send_message(chat_id=chat_id, text="No saved Gemini API key pin found.")
+        return
+
+    keys = parse_api_keys(raw_arg)
+    if not keys:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ No valid key found. Usage: `/apikey YOUR_GEMINI_KEY` (or comma-separated keys).",
+            parse_mode="Markdown",
+        )
+        return
+
+    enc_token = encrypt_api_key(",".join(keys), _encryption_secret())
+    pin_text = (
+        "🔐 <b>Saved Gemini API key (encrypted — keep pinned)</b>\n"
+        f"<code>{enc_token}</code>\n"
+        "<i>Used only by this bot. Use /apikey clear to remove.</i>"
     )
+    _old_keys, old_pin = await _load_pinned_user_keys(context.bot, chat_id)
+    updated_existing = False
+    if old_pin is not None:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=old_pin.message_id,
+                text=pin_text,
+                parse_mode="HTML",
+            )
+            updated_existing = True
+        except Exception:
+            updated_existing = False
 
+    if not updated_existing:
+        sent = await context.bot.send_message(chat_id=chat_id, text=pin_text, parse_mode="HTML")
+        try:
+            await context.bot.pin_chat_message(chat_id=chat_id, message_id=sent.message_id, disable_notification=True)
+        except Exception:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="⚠️ Could not pin the encrypted key message automatically — please pin the message above manually (and give the bot Pin permission in groups).",
+            )
 
-async def handle_provider_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    if not q:
-        return
-    await q.answer()
-    choice = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
-    if choice not in {k for k, _ in SELECTABLE_PROVIDERS}:
-        return
-    STATE.user_providers[update.effective_chat.id] = choice
-    await q.edit_message_text(
-        f"✅ AI Provider set to *{provider_label(choice)}*",
+    masked = ", ".join(f"`{mask_api_key(k)}`" for k in keys)
+    warn = ""
+    if not any(k.startswith("AIza") for k in keys):
+        warn = "\n⚠️ Note: Gemini keys usually start with `AIza` — double-check if extraction fails."
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"✅ Saved {len(keys)} Gemini key{'s' if len(keys) != 1 else ''} (encrypted in pin): {masked}\n"
+        "Your message was deleted for security." + warn,
         parse_mode="Markdown",
     )
 
@@ -290,6 +386,19 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     chat_id = update.effective_chat.id
+    user_id = update.effective_user.id if update.effective_user else None
+
+    pinned_keys, _pin = await _load_pinned_user_keys(context.bot, chat_id)
+    has_env_access = _is_owner(user_id) and bool(_env_gemini_keys())
+    if not pinned_keys and not has_env_access:
+        await update.message.reply_text(
+            "🔑 No Gemini API key found for your account.\n"
+            "Set your own key first with:\n`/apikey YOUR_GEMINI_KEY`\n"
+            "(It will be encrypted and stored in a pinned message, and your message will be deleted.)",
+            parse_mode="Markdown",
+        )
+        return
+
     job_id = uuid.uuid4().hex[:8]
     raw_caption = (update.message.caption or "").strip()
     caption_crop = parse_cropper_from_text(raw_caption)
@@ -299,22 +408,22 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if caption_crop is not None and raw_caption.lower().replace("_", " ") in ("old allen", "new allen", "allen old", "allen new", "off", "none", "no crop", "nocrop"):
         custom_name = None
 
-    chosen_provider = STATE.get_provider(chat_id)
+    key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
     pos = len(STATE.pending_jobs) + (1 if STATE.active_job else 0) + 1
     status_msg = await update.message.reply_text(
-        f"📥 Queued #{pos}: {doc.file_name} (ai: {chosen_provider}, crop: {cropper_label(chosen_cropper)})"
+        f"📥 Queued #{pos}: {doc.file_name} (gemini: {key_tag}, crop: {cropper_label(chosen_cropper)})"
         + (f" — as: {custom_name}" if custom_name else ""),
         reply_markup=_cancel_markup(job_id),
     )
     job = PdfJob(
         job_id=job_id,
         chat_id=chat_id,
+        user_id=user_id,
         file_id=doc.file_id,
         file_name=doc.file_name,
         status_message_id=status_msg.message_id,
         chapter_override=custom_name,
         cropper=chosen_cropper,
-        provider=chosen_provider,
     )
     STATE.pending_jobs.append(job)
     await STATE.queue.put(job)
@@ -350,8 +459,6 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             str(status_file),
             "--cropper",
             job.cropper,
-            "--provider",
-            job.provider,
         ]
         if job.chapter_override:
             cmd.extend(["--chapter", job.chapter_override])
@@ -359,6 +466,16 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         env = os.environ.copy()
         env["SKIP_RAPIDOCR"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        user_keys, _pin = await _load_pinned_user_keys(app.bot, job.chat_id)
+        if user_keys:
+            env["USER_GEMINI_API_KEYS"] = ",".join(user_keys)
+        else:
+            env.pop("USER_GEMINI_API_KEYS", None)
+        allow_env = _is_owner(job.user_id)
+        env["ALLOW_ENV_GEMINI_KEYS"] = "1" if allow_env else "0"
+        if not allow_env:
+            env.pop("GEMINI_API_KEY", None)
+            env.pop("GOOGLE_API_KEY", None)
         with stderr_log.open("wb") as err_f:
             proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env, stderr=err_f)
             STATE.active_proc = proc
@@ -433,7 +550,7 @@ async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Intro & usage"),
-            BotCommand("provider", "Choose AI provider (Auto/OpenRouter/Gemini)"),
+            BotCommand("apikey", "Set/view/clear encrypted Gemini API key"),
             BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
             BotCommand("help", "How to use the bot"),
             BotCommand("queue", "Show running & queued PDFs"),
@@ -481,11 +598,10 @@ def main() -> None:
     app = Application.builder().token(token).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
-    app.add_handler(CommandHandler("provider", cmd_provider))
+    app.add_handler(CommandHandler("apikey", cmd_apikey))
     app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
-    app.add_handler(CallbackQueryHandler(handle_provider_callback, pattern=r"^prov:"))
     app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel:"))
     app.add_handler(MessageHandler(filters.Document.PDF | filters.Document.FileExtension("pdf"), handle_pdf))
