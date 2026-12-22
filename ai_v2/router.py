@@ -23,20 +23,20 @@ except Exception:
 DEFAULT_GEMINI_FAST = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-helium"]
 DEFAULT_GEMINI_STRONG = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash"]
 DEFAULT_OR_FAST = [
-    "google/gemini-3.1-flash-lite",
-    "google/gemini-2.5-flash-lite",
-    "google/gemini-3.6-flash",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "google/gemma-4-31b-it:free",
 ]
 DEFAULT_OR_STRONG = [
-    "google/gemini-3.8-flash",
-    "google/gemini-2.5-pro-preview",
-    "anthropic/claude-sonnet-4.6",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
 ]
 
 RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", re.IGNORECASE)
 RETRY_IN_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
 DAILY_HINTS = ("perday", "per day", "rpd", "daily quota", "requests per day", "generate_content_free_tier_requests")
-PERMANENT_HINTS = ("404", "no longer available", "not found", "no provider serves", "model_not_found")
+PERMANENT_HINTS = ("402", "insufficient credits", "404", "no longer available", "not found", "no provider serves", "model_not_found")
 TRANSIENT_HINTS = ("429", "502", "503", "504", "resource_exhausted", "overloaded", "unavailable", "timeout", "rate limit")
 
 
