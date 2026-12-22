@@ -1,9 +1,4 @@
-"""Zero-dependency shared constants and pure-stdlib helpers for the Telegram bot.
-
-Keeping these out of `ai_repair`, `gemini_verifier`, and `allen_crop_adapter`
-ensures `bot.py` never imports PyMuPDF (`fitz`), Pillow, OpenCV, NumPy, or
-`google-genai` inside the long-lived Render Free (512 MB) web process.
-"""
+"""Zero-dependency shared constants and pure-stdlib helpers for the Telegram bot."""
 
 from __future__ import annotations
 

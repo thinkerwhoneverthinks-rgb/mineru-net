@@ -37,7 +37,12 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from telegram_bot.constants import load_dotenv_light
+from telegram_bot.constants import (
+    SELECTABLE_CROPPERS,
+    cropper_label,
+    load_dotenv_light,
+    parse_cropper_from_text,
+)
 
 load_dotenv_light(ROOT_DIR / ".env")
 
@@ -66,6 +71,7 @@ class PdfJob:
     file_name: str
     status_message_id: int
     chapter_override: str | None = None
+    cropper: str = "none"
     cancelled: bool = False
 
 
@@ -75,7 +81,11 @@ class BotState:
         self.active_job: PdfJob | None = None
         self.active_proc: asyncio.subprocess.Process | None = None
         self.pending_jobs: list[PdfJob] = []
+        self.user_croppers: dict[int, str] = {}
         self.worker_task: asyncio.Task[None] | None = None
+
+    def get_cropper(self, chat_id: int) -> str:
+        return self.user_croppers.get(chat_id, "none")
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -132,11 +142,54 @@ async def _send_doc(bot: Any, chat_id: int, file_path: Path, caption: str) -> No
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         return
+    cur_crop = STATE.get_cropper(update.effective_chat.id)
     await update.message.reply_text(
         "👋 *Minerunet AI v2 Bot*\n\n"
-        "Send any PDF (add a caption to set a custom chapter name).\n"
-        "• Pipeline: MinerU draft → 3-page AI batches (OpenRouter + Gemini) → 300 DPI crops + SVGs → standalone HTML + ZIP\n"
-        "• Commands: `/queue`, `/cancel`, `/help`",
+        f"Allen full-cropper: *{cropper_label(cur_crop)}*\n"
+        "Send any PDF (add a caption to set a custom chapter name, or include `old allen` / `new allen`).\n"
+        "• Pipeline: MinerU draft → 3-page AI batches (OpenRouter + Gemini) → strong verify → 300 DPI crops + SVGs → HTML + ZIP\n"
+        "• Commands: `/crop`, `/queue`, `/cancel`, `/help`",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_crop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        return
+    chat_id = update.effective_chat.id
+    if context.args:
+        parsed = parse_cropper_from_text(" ".join(context.args))
+        if parsed is not None:
+            STATE.user_croppers[chat_id] = parsed
+            await update.message.reply_text(
+                f"✅ Allen full-cropper set to *{cropper_label(parsed)}*.",
+                parse_mode="Markdown",
+            )
+            return
+    cur = STATE.get_cropper(chat_id)
+    rows = [
+        [InlineKeyboardButton(f"{'✅ ' if k == cur else ''}{label}", callback_data=f"crop:{k}")]
+        for k, label in SELECTABLE_CROPPERS
+    ]
+    await update.message.reply_text(
+        "Choose Allen full-cropper for questions with `>1` real raster image (or image-tables):\n"
+        f"Current: *{cropper_label(cur)}*",
+        parse_mode="Markdown",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
+
+
+async def handle_crop_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    choice = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    if choice not in {k for k, _ in SELECTABLE_CROPPERS}:
+        return
+    STATE.user_croppers[update.effective_chat.id] = choice
+    await q.edit_message_text(
+        f"✅ Allen full-cropper set to *{cropper_label(choice)}*",
         parse_mode="Markdown",
     )
 
@@ -187,10 +240,18 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
     chat_id = update.effective_chat.id
     job_id = uuid.uuid4().hex[:8]
-    custom_name = (update.message.caption or "").strip() or None
+    raw_caption = (update.message.caption or "").strip()
+    caption_crop = parse_cropper_from_text(raw_caption)
+    chosen_cropper = caption_crop if caption_crop is not None else STATE.get_cropper(chat_id)
+    # Strip cropper keyword from custom chapter name if caption was just 'old allen' / 'new allen'
+    custom_name = raw_caption or None
+    if caption_crop is not None and raw_caption.lower().replace("_", " ") in ("old allen", "new allen", "allen old", "allen new", "off", "none", "no crop", "nocrop"):
+        custom_name = None
+
     pos = len(STATE.pending_jobs) + (1 if STATE.active_job else 0) + 1
     status_msg = await update.message.reply_text(
-        f"📥 Queued #{pos}: {doc.file_name}" + (f" (as: {custom_name})" if custom_name else ""),
+        f"📥 Queued #{pos}: {doc.file_name} (crop: {cropper_label(chosen_cropper)})"
+        + (f" — as: {custom_name}" if custom_name else ""),
         reply_markup=_cancel_markup(job_id),
     )
     job = PdfJob(
@@ -200,9 +261,11 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         file_name=doc.file_name,
         status_message_id=status_msg.message_id,
         chapter_override=custom_name,
+        cropper=chosen_cropper,
     )
     STATE.pending_jobs.append(job)
     await STATE.queue.put(job)
+    _ensure_worker_started(context.application)
 
 
 async def _run_job(app: Application, job: PdfJob) -> None:
@@ -232,6 +295,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             str(result_path),
             "--status-file",
             str(status_file),
+            "--cropper",
+            job.cropper,
         ]
         if job.chapter_override:
             cmd.extend(["--chapter", job.chapter_override])
@@ -300,16 +365,24 @@ async def _worker_loop(app: Application) -> None:
             STATE.queue.task_done()
 
 
+def _ensure_worker_started(app: Application) -> None:
+    """Start the sequential queue consumer if not already running (fixes webhook mode!)."""
+    if STATE.worker_task is None or STATE.worker_task.done():
+        STATE.worker_task = asyncio.create_task(_worker_loop(app))
+        print("[BOT] Queue worker loop started.", flush=True)
+
+
 async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Intro & usage"),
+            BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
             BotCommand("help", "How to use the bot"),
             BotCommand("queue", "Show running & queued PDFs"),
             BotCommand("cancel", "Cancel running or queued job"),
         ]
     )
-    STATE.worker_task = asyncio.create_task(_worker_loop(app))
+    _ensure_worker_started(app)
 
 
 async def _run_webhook(app: Application, render_url: str, port: int) -> None:
@@ -335,6 +408,7 @@ async def _run_webhook(app: Application, render_url: str, port: int) -> None:
 
     async with app:
         await app.start()
+        await _post_init(app)
         await app.bot.set_webhook(url=webhook_url)
         print(f"[BOT] AI v2 running in WEBHOOK mode -> {webhook_url}", flush=True)
         await asyncio.Event().wait()
@@ -349,8 +423,10 @@ def main() -> None:
     app = Application.builder().token(token).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel:"))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
 

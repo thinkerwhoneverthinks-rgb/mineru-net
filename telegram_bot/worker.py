@@ -43,6 +43,7 @@ def main() -> int:
     parser.add_argument("--result-json", required=True, help="Where to write result summary JSON.")
     parser.add_argument("--status-file", default=None, help="Optional live status text file.")
     parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
+    parser.add_argument("--cropper", default="none", choices=["none", "old_allen", "new_allen"], help="Optional Allen full-cropper for >1 real-image Qs.")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -58,6 +59,7 @@ def main() -> int:
             on_status=lambda m: _emit_status(status_p, m),
             pages_per_batch=int(os.environ.get("AI_V2_PAGES_PER_BATCH", "3")),
             crop_dpi=int(os.environ.get("AI_V2_CROP_DPI", "300")),
+            cropper_key=args.cropper,
         )
     except Exception as exc:
         traceback.print_exc()

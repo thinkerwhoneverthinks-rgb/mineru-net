@@ -260,6 +260,7 @@ def run_ai_v2_pipeline(
     on_status: Callable[[str], None] | None = None,
     pages_per_batch: int = 3,
     crop_dpi: int = 300,
+    cropper_key: str = "none",
 ) -> dict[str, Any]:
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
@@ -486,6 +487,22 @@ def run_ai_v2_pipeline(
             }
         ],
     }
+
+    # Optional old/new Allen full-crop pass for questions that STILL have >1 real raster image
+    full_cropped_qnums: list[int] = []
+    if cropper_key in ("old_allen", "new_allen"):
+        from ai_v2.allen_crop import apply_allen_full_crops_v2
+
+        emit(f"✂️ [AI v2] Checking >1 real-image questions with {cropper_key}...")
+        full_cropped_qnums = apply_allen_full_crops_v2(
+            pdf_path=pdf_path,
+            cropper_key=cropper_key,
+            quizzy_json=quizzy_json,
+            out_dir=out_dir,
+        )
+        if full_cropped_qnums:
+            crop_qnums_set.update(full_cropped_qnums)
+            svg_qnums_set.difference_update(full_cropped_qnums)
 
     json_path = out_dir / f"{slug}.json"
     html_path = out_dir / f"{slug}.html"
