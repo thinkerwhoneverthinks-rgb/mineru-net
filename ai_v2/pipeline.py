@@ -192,6 +192,7 @@ def _verify_and_fix_with_strong_ai(
         "required_media_present": "OK",
         "no_misplaced_images": "OK",
         "tables_ok": "OK",
+        "opt_table_last": "OK",
     }
     if not ordered_qs:
         return ordered_qs, ak_map, 0, checks
@@ -349,6 +350,7 @@ def _run_local_quality_checks(
     bad_opts: list[int] = []
     missing_media: list[int] = []
     missing_tables: list[int] = []
+    opt_table_not_last: list[int] = []
     dup_img_qs: list[int] = []
     stem_table_qnums: list[int] = []
     opt_table_qnums: list[int] = []
@@ -365,6 +367,15 @@ def _run_local_quality_checks(
                 has_opt_tbl = any("<table" in str(o or "").lower() for o in opts)
                 if has_stem_tbl:
                     stem_table_qnums.append(qn)
+                    # Verify option-matrix table (<th>Option</th>) is at the VERY END of question text
+                    low_st = stem_txt.lower()
+                    opt_tbl_pos = low_st.rfind("<table")
+                    if opt_tbl_pos != -1 and "<th>option</th>" in low_st[opt_tbl_pos:]:
+                        end_tbl = low_st.find("</table>", opt_tbl_pos)
+                        if end_tbl != -1:
+                            trailing = re.sub(r"<[^>]+>|\s+", "", stem_txt[end_tbl + 8 :])
+                            if trailing:
+                                opt_table_not_last.append(qn)
                 if has_opt_tbl:
                     opt_table_qnums.append(qn)
                 if len(opts) != 4:
@@ -417,6 +428,7 @@ def _run_local_quality_checks(
     _merge("required_media_present", missing_media, "Missing Q#")
     _merge("no_misplaced_images", dup_img_qs, "Dup img Q#")
     _merge("tables_ok", missing_tables, "No table Q#")
+    _merge("opt_table_last", opt_table_not_last, "Trailing txt Q#")
     return final, sorted(set(stem_table_qnums)), sorted(set(opt_table_qnums))
 
 
@@ -462,6 +474,7 @@ def _build_rich_table_html(
         ("Req. Image & SVG", "required_media_present"),
         ("No Misplaced Img", "no_misplaced_images"),
         ("Tables Converted", "tables_ok"),
+        ("Opt. Table Last", "opt_table_last"),
     ):
         st, detail = _c_status(checks.get(key, "OK"))
         rows.append((label, st, detail))
