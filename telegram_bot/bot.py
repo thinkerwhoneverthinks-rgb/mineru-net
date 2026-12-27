@@ -977,8 +977,31 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     is_json = low_name.endswith(".json")
     is_pdf = low_name.endswith(".pdf")
     is_zip = low_name.endswith(".zip")
-    if not is_pdf and not is_json and not is_zip:
-        await update.message.reply_text("Please send a `.pdf`, `.json`, or images `.zip` file.", parse_mode="Markdown")
+    is_img = low_name.endswith((".png", ".jpg", ".jpeg", ".webp"))
+    if not is_pdf and not is_json and not is_zip and not is_img:
+        await update.message.reply_text("Please send a `.pdf`, `.json`, images `.zip`, or Answer Key image (`.png`/`.jpg`/`.webp`).", parse_mode="Markdown")
+        return
+
+    if is_img:
+        if STATE.test_multi_mode.get(chat_id):
+            tok = uuid.uuid4().hex[:8]
+            STATE.pending_role_pdfs[tok] = {"file_id": doc.file_id, "file_name": fname}
+            kb = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton("🔑 Answer Key", callback_data=f"trole:ak:{tok}"),
+                    InlineKeyboardButton("🗑 Skip", callback_data=f"trole:skip:{tok}"),
+                ]]
+            )
+            await update.message.reply_text(
+                f"🖼️ Received image `{fname}`.\nUse this as the Answer Key?",
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+            return
+        await update.message.reply_text(
+            "Image Answer Keys are supported in *Multiple PDFs* `/test` mode! Run `/test` → *Multiple PDFs* first.",
+            parse_mode="Markdown",
+        )
         return
 
     out_mode = STATE.get_output_mode(chat_id)
@@ -1171,6 +1194,33 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     STATE.pending_jobs.append(job)
     await STATE.queue.put(job)
     _ensure_worker_started(context.application)
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message or not update.message.photo:
+        return
+    chat_id = update.effective_chat.id
+    if not STATE.test_multi_mode.get(chat_id):
+        await update.message.reply_text(
+            "Photo Answer Keys are supported in *Multiple PDFs* `/test` mode! Run `/test` → *Multiple PDFs* first.",
+            parse_mode="Markdown",
+        )
+        return
+    photo = update.message.photo[-1]  # highest resolution
+    fname = f"answer_key_{uuid.uuid4().hex[:6]}.jpg"
+    tok = uuid.uuid4().hex[:8]
+    STATE.pending_role_pdfs[tok] = {"file_id": photo.file_id, "file_name": fname}
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("🔑 Answer Key", callback_data=f"trole:ak:{tok}"),
+            InlineKeyboardButton("🗑 Skip", callback_data=f"trole:skip:{tok}"),
+        ]]
+    )
+    await update.message.reply_text(
+        f"🖼️ Received Answer Key photo (`{fname}`).\nConfirm using this as the Answer Key?",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
 
 
 async def _run_job(app: Application, job: PdfJob) -> None:
@@ -1451,10 +1501,15 @@ def main() -> None:
             filters.Document.PDF
             | filters.Document.FileExtension("pdf")
             | filters.Document.FileExtension("json")
-            | filters.Document.FileExtension("zip"),
+            | filters.Document.FileExtension("zip")
+            | filters.Document.FileExtension("png")
+            | filters.Document.FileExtension("jpg")
+            | filters.Document.FileExtension("jpeg")
+            | filters.Document.FileExtension("webp"),
             handle_document,
         )
     )
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
 
     render_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
     if render_url:

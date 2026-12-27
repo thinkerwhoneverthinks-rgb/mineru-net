@@ -235,6 +235,35 @@ def parse_solutions_from_mineru(
     return merged_ak, sol_text_map, sol_imgs
 
 
+def parse_answer_key_from_image(image_path: Path, router: Any) -> dict[int, int]:
+    """Extract `{q_num: 0..3}` from an Answer Key image using a single Gemini Vision call."""
+    if router is None or not image_path.is_file():
+        return {}
+    prompt = (
+        "Read the ENTIRE Answer Key in this image carefully.\n"
+        "Map every question number to 0-based index: a/1→0, b/2→1, c/3→2, d/4→3.\n"
+        "Return STRICT JSON ONLY:\n"
+        '{"ak": {"1": 0, "2": 1, "3": 2}}'
+    )
+    try:
+        raw = router.generate_json(prompt, [image_path], tier="strong", label="ak_image", max_tokens=4096)
+    except Exception:
+        return {}
+    ak: dict[int, int] = {}
+    src = raw.get("ak") if isinstance(raw, dict) and isinstance(raw.get("ak"), dict) else (raw if isinstance(raw, dict) else {})
+    for k, v in src.items():
+        if not str(k).strip().isdigit():
+            continue
+        qn = int(str(k).strip())
+        if isinstance(v, int) and 0 <= v <= 3:
+            ak[qn] = v
+        else:
+            ci = _to_opt_idx(str(v))
+            if ci is not None:
+                ak[qn] = ci
+    return ak
+
+
 def merge_ak_and_solutions_into_quizzy(
     quizzy_json: dict[str, Any],
     ak_from_ak_pdf: dict[int, int] | None,

@@ -26,6 +26,7 @@ from ai_v2.prompt_templates import build_ai_chat_prompt, build_partial_progress_
 from ai_v2.router import GeminiRouter
 from ai_v2.sol_ak_parser import (
     merge_ak_and_solutions_into_quizzy,
+    parse_answer_key_from_image,
     parse_answer_key_from_mineru,
     parse_solutions_from_mineru,
 )
@@ -929,9 +930,14 @@ def run_ai_v2_pipeline(
     sol_text_map: dict[int, str] = {}
     sol_img_map: dict[int, str] = {}
     if ak_pdf_path is not None and ak_pdf_path.is_file():
-        ak_ocr = _run_mineru_pdf(ak_pdf_path.resolve(), ocr_root / "ak", emit, "Answer Key PDF")
-        ak_from_ak_pdf = parse_answer_key_from_mineru(ak_ocr)
-        emit(f"🔑 Parsed {len(ak_from_ak_pdf)} answer(s) from Answer Key PDF.")
+        if ak_pdf_path.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
+            emit(f"🔑 Reading Answer Key image `{ak_pdf_path.name}` with Gemini Vision...")
+            ak_from_ak_pdf = parse_answer_key_from_image(ak_pdf_path.resolve(), router)
+            emit(f"🔑 Parsed {len(ak_from_ak_pdf)} answer(s) from Answer Key image.")
+        else:
+            ak_ocr = _run_mineru_pdf(ak_pdf_path.resolve(), ocr_root / "ak", emit, "Answer Key PDF")
+            ak_from_ak_pdf = parse_answer_key_from_mineru(ak_ocr)
+            emit(f"🔑 Parsed {len(ak_from_ak_pdf)} answer(s) from Answer Key PDF.")
     if sol_pdf_path is not None and sol_pdf_path.is_file():
         sol_ocr = _run_mineru_pdf(sol_pdf_path.resolve(), ocr_root / "sol", emit, "Solutions PDF")
         ak_from_sol_pdf, sol_text_map, sol_img_map = parse_solutions_from_mineru(sol_ocr)
