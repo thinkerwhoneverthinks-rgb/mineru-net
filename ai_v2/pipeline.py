@@ -24,6 +24,11 @@ if str(ROOT_DIR) not in sys.path:
 from ai_v2.extractor import PartialExtractionError, extract_pdf_in_batches
 from ai_v2.prompt_templates import build_ai_chat_prompt, build_partial_progress_payload
 from ai_v2.router import GeminiRouter
+from ai_v2.sol_ak_parser import (
+    merge_ak_and_solutions_into_quizzy,
+    parse_answer_key_from_mineru,
+    parse_solutions_from_mineru,
+)
 from ai_v2.svg_gen import generate_svgs_for_items
 from render_custom_test_html import quizzy_json_to_custom_test_data, write_custom_test_html
 from render_quizzy_html import write_question_cafe_html
@@ -523,6 +528,35 @@ def _build_zip(out_dir: Path, slug: str) -> Path:
     return zip_path
 
 
+def _run_mineru_pdf(pdf_path: Path, ocr_root: Path, emit: Callable[[str], None], label: str) -> Path | None:
+    ocr_dir = ocr_root / pdf_path.stem
+    if list(ocr_dir.glob("*_content_list.json")):
+        return ocr_dir
+    emit(f"⏳ Running MinerU on {label}: `{pdf_path.name}`...")
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        emit(f"⚠️ MinerU failed on {label} (`{pdf_path.name}`).")
+        return None
+    return ocr_dir if list(ocr_dir.glob("*_content_list.json")) else None
+
+
 def run_ai_v2_pipeline(
     pdf_path: Path,
     work_dir: Path,
@@ -536,6 +570,8 @@ def run_ai_v2_pipeline(
     quota_file: Path | None = None,
     selected_models: list[str] | None = None,
     output_mode: str = "quizzy",
+    ak_pdf_path: Path | None = None,
+    sol_pdf_path: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
@@ -886,6 +922,41 @@ def run_ai_v2_pipeline(
         if full_cropped_qnums:
             crop_qnums_set.update(full_cropped_qnums)
             svg_qnums_set.difference_update(full_cropped_qnums)
+
+    # Merge optional separate Answer Key PDF and/or Solutions PDF
+    ak_from_ak_pdf: dict[int, int] = {}
+    ak_from_sol_pdf: dict[int, int] = {}
+    sol_text_map: dict[int, str] = {}
+    sol_img_map: dict[int, str] = {}
+    if ak_pdf_path is not None and ak_pdf_path.is_file():
+        ak_ocr = _run_mineru_pdf(ak_pdf_path.resolve(), ocr_root / "ak", emit, "Answer Key PDF")
+        ak_from_ak_pdf = parse_answer_key_from_mineru(ak_ocr)
+        emit(f"🔑 Parsed {len(ak_from_ak_pdf)} answer(s) from Answer Key PDF.")
+    if sol_pdf_path is not None and sol_pdf_path.is_file():
+        sol_ocr = _run_mineru_pdf(sol_pdf_path.resolve(), ocr_root / "sol", emit, "Solutions PDF")
+        ak_from_sol_pdf, sol_text_map, sol_img_map = parse_solutions_from_mineru(sol_ocr)
+        emit(
+            f"💡 Parsed {len(sol_text_map)} solution(s) + {len(ak_from_sol_pdf)} answer(s) "
+            "from Solutions PDF (supports table & inline `1] a` format)."
+        )
+    if ak_from_ak_pdf or ak_from_sol_pdf or sol_text_map or sol_img_map:
+        ans_app, sol_app = merge_ak_and_solutions_into_quizzy(
+            quizzy_json,
+            ak_from_ak_pdf=ak_from_ak_pdf,
+            ak_from_sol_pdf=ak_from_sol_pdf,
+            sol_text_map=sol_text_map,
+            sol_img_map=sol_img_map,
+            out_dir=out_dir,
+        )
+        # Recompute missing_ak after merging AK/Solutions PDFs
+        missing_ak = [
+            int(q.get("originalNumber") or 0)
+            for ch in quizzy_json.get("chapters") or []
+            for t in ch.get("topics") or []
+            for q in t.get("questions") or []
+            if q.get("correct") not in (0, 1, 2, 3)
+        ]
+        emit(f"🔗 Merged {ans_app} answer key(s) & {sol_app} solution(s) into questions.")
 
     json_path = out_dir / f"{slug}.json"
     html_path = out_dir / f"{slug}.html"

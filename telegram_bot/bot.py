@@ -226,6 +226,10 @@ class PdfJob:
     output_mode: str = "quizzy"  # "quizzy" | "test"
     images_zip_file_id: str | None = None
     images_zip_name: str | None = None
+    ak_pdf_file_id: str | None = None
+    ak_pdf_name: str | None = None
+    sol_pdf_file_id: str | None = None
+    sol_pdf_name: str | None = None
     cancelled: bool = False
 
 
@@ -240,6 +244,9 @@ class BotState:
         self.user_output_mode: dict[int, str] = {}
         self.user_pending_name: dict[int, str] = {}
         self.pending_build_json: dict[int, dict[str, Any]] = {}
+        self.test_multi_mode: dict[int, bool] = {}
+        self.test_bundles: dict[int, dict[str, Any]] = {}
+        self.pending_role_pdfs: dict[str, dict[str, Any]] = {}
         self.worker_task: asyncio.Task[None] | None = None
 
     def get_cropper(self, chat_id: int) -> str:
@@ -577,6 +584,35 @@ async def cmd_mnet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("✅ Switched back to *Full AI + MinerU* mode.", parse_mode="Markdown")
 
 
+def _format_bundle_text(chat_id: int) -> str:
+    b = STATE.test_bundles.get(chat_id) or {}
+    tname = b.get("name") or STATE.user_pending_name.get(chat_id) or "(auto from Question Paper)"
+    qp = f"✅ `{b['qp']['file_name']}`" if b.get("qp") else "⏳ waiting (required)"
+    ak = f"✅ `{b['ak']['file_name']}`" if b.get("ak") else "⏳ optional"
+    sol = f"✅ `{b['sol']['file_name']}`" if b.get("sol") else "⏳ optional"
+    return (
+        "🧪 *Multi-PDF Custom Test Bundle*\n"
+        f"Name: *{tname}*\n"
+        f"• 📝 Question Paper: {qp}\n"
+        f"• 🔑 Answer Key: {ak}\n"
+        f"• 💡 Solutions: {sol}\n\n"
+        "Upload your PDFs (2 or 3 PDFs in any order). I'll ask you to confirm each PDF's role.\n"
+        "_Tip: Solutions PDF works even with NO Answer Key — supports p.1 table & inline `1] a` format!_"
+    )
+
+
+def _bundle_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    b = STATE.test_bundles.get(chat_id) or {}
+    rows: list[list[InlineKeyboardButton]] = []
+    if b.get("qp"):
+        rows.append([InlineKeyboardButton("▶️ Start Building Test", callback_data="tmulti:start")])
+    rows.append([
+        InlineKeyboardButton("🔄 Reset Bundle", callback_data="tmulti:reset"),
+        InlineKeyboardButton("❌ Exit Multi-PDF", callback_data="tmulti:exit"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
 async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update) or not update.message:
         return
@@ -584,31 +620,182 @@ async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     arg = " ".join(context.args).strip() if context.args else ""
     if arg.lower() in ("off", "normal", "chapter", "quizzy"):
         STATE.user_output_mode[chat_id] = "quizzy"
+        STATE.test_multi_mode[chat_id] = False
+        STATE.test_bundles.pop(chat_id, None)
         STATE.user_pending_name.pop(chat_id, None)
         await update.message.reply_text("✅ Output mode set back to *Quizzy Chapter*.", parse_mode="Markdown")
         return
     if arg:
-        STATE.user_output_mode[chat_id] = "test"
         STATE.user_pending_name[chat_id] = arg
-        await update.message.reply_text(
-            f"🧪 *Custom Test mode ON* — next file will be built as *{arg}*.\n"
-            "Supports full AI, partial progress resume, `/mnet`, and uploading a final `.json`!\n"
-            "Use `/test off` to switch back to Quizzy Chapter mode.",
+    STATE.user_output_mode[chat_id] = "test"
+    cur_name = STATE.user_pending_name.get(chat_id) or "(auto from PDF name)"
+    kb = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("📄 1 PDF (All-in-one)", callback_data="tmode:single")],
+            [InlineKeyboardButton("📚 Multiple PDFs (QP + AK / Sol)", callback_data="tmode:multi")],
+            [InlineKeyboardButton("❌ Turn Off /test", callback_data="tmode:off")],
+        ]
+    )
+    await update.message.reply_text(
+        f"🧪 *Custom Test Mode*\nName: *{cur_name}*\n\n"
+        "How are your test files split?",
+        parse_mode="Markdown",
+        reply_markup=kb,
+    )
+
+
+async def handle_test_mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    chat_id = update.effective_chat.id
+    choice = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    if choice == "off":
+        STATE.user_output_mode[chat_id] = "quizzy"
+        STATE.test_multi_mode[chat_id] = False
+        STATE.test_bundles.pop(chat_id, None)
+        await q.edit_message_text("✅ Output mode set back to *Quizzy Chapter*.", parse_mode="Markdown")
+        return
+    if choice == "single":
+        STATE.user_output_mode[chat_id] = "test"
+        STATE.test_multi_mode[chat_id] = False
+        STATE.test_bundles.pop(chat_id, None)
+        nm = STATE.user_pending_name.get(chat_id)
+        await q.edit_message_text(
+            "🧪 *Custom Test Mode (1 PDF)* ON"
+            + (f" — Name: *{nm}*" if nm else "")
+            + "\nSend your PDF (or final `.json`) and I'll build the Custom Test HTML!",
             parse_mode="Markdown",
         )
         return
-    new_mode = "quizzy" if STATE.get_output_mode(chat_id) == "test" else "test"
-    STATE.user_output_mode[chat_id] = new_mode
-    if new_mode == "test":
-        await update.message.reply_text(
-            "🧪 *Custom Test mode ON*\n"
-            "Next PDF or `.json` will render the interactive Custom Test HTML (timer, sections, PDF print, summary report).\n"
-            "Tip: set a name anytime with `/test My Test Name` (or PDF/JSON caption).\n"
-            "Use `/test off` to return to Quizzy Chapter mode.",
+    if choice == "multi":
+        STATE.user_output_mode[chat_id] = "test"
+        STATE.test_multi_mode[chat_id] = True
+        STATE.test_bundles[chat_id] = {
+            "name": STATE.user_pending_name.get(chat_id),
+            "qp": None,
+            "ak": None,
+            "sol": None,
+        }
+        await q.edit_message_text(
+            _format_bundle_text(chat_id),
             parse_mode="Markdown",
+            reply_markup=_bundle_keyboard(chat_id),
         )
-    else:
-        await update.message.reply_text("✅ Output mode set back to *Quizzy Chapter*.", parse_mode="Markdown")
+
+
+async def handle_test_role_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    chat_id = update.effective_chat.id
+    parts = (q.data or "").split(":", 2)
+    if len(parts) != 3:
+        return
+    _, role, token = parts
+    rec = STATE.pending_role_pdfs.pop(token, None)
+    if not rec:
+        await q.edit_message_text("This PDF confirmation expired.")
+        return
+    if role == "skip":
+        await q.edit_message_text(f"🗑 Skipped `{rec['file_name']}`.", parse_mode="Markdown")
+        return
+    if role not in ("qp", "ak", "sol"):
+        return
+    bundle = STATE.test_bundles.setdefault(
+        chat_id,
+        {"name": STATE.user_pending_name.get(chat_id), "qp": None, "ak": None, "sol": None},
+    )
+    bundle[role] = {"file_id": rec["file_id"], "file_name": rec["file_name"]}
+    role_lbl = {"qp": "📝 Question Paper", "ak": "🔑 Answer Key", "sol": "💡 Solutions"}[role]
+    await q.edit_message_text(
+        f"✅ Confirmed *{role_lbl}*: `{rec['file_name']}`\n\n" + _format_bundle_text(chat_id),
+        parse_mode="Markdown",
+        reply_markup=_bundle_keyboard(chat_id),
+    )
+
+
+async def handle_test_multi_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    chat_id = update.effective_chat.id
+    user_id = update.effective_user.id if update.effective_user else None
+    action = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    if action == "exit":
+        STATE.test_multi_mode[chat_id] = False
+        STATE.test_bundles.pop(chat_id, None)
+        await q.edit_message_text("Exited Multi-PDF Custom Test mode.")
+        return
+    if action == "reset":
+        STATE.test_bundles[chat_id] = {
+            "name": STATE.user_pending_name.get(chat_id),
+            "qp": None,
+            "ak": None,
+            "sol": None,
+        }
+        await q.edit_message_text(
+            "🔄 Bundle cleared.\n\n" + _format_bundle_text(chat_id),
+            parse_mode="Markdown",
+            reply_markup=_bundle_keyboard(chat_id),
+        )
+        return
+    if action == "start":
+        bundle = STATE.test_bundles.get(chat_id) or {}
+        qp = bundle.get("qp")
+        if not qp:
+            await q.answer("Please confirm a Question Paper PDF first!", show_alert=True)
+            return
+        ak = bundle.get("ak")
+        sol = bundle.get("sol")
+        tname = bundle.get("name") or STATE.user_pending_name.pop(chat_id, None)
+        if not STATE.is_mnet_mode(chat_id):
+            pinned_keys, _enc, _q, _m, _pin = await _load_pin_state(context.bot, chat_id)
+            if not pinned_keys and not (_is_owner(user_id) and _env_gemini_keys()):
+                await q.edit_message_text(
+                    "🔑 No Gemini API key found.\nSet one with `/apikey YOUR_KEY` or toggle `/mnet` for MinerU-only.",
+                    parse_mode="Markdown",
+                )
+                return
+
+        job_id = uuid.uuid4().hex[:8]
+        pos = len(STATE.pending_jobs) + (1 if STATE.active_job else 0) + 1
+        extras = []
+        if ak:
+            extras.append("AK")
+        if sol:
+            extras.append("Sol")
+        extra_txt = f" + {'+'.join(extras)}" if extras else ""
+        status_msg = await q.message.reply_text(
+            f"📥 Queued #{pos}: {qp['file_name']}{extra_txt} (multi-pdf test)"
+            + (f" — as: {tname}" if tname else ""),
+            reply_markup=_cancel_markup(job_id),
+        )
+        job = PdfJob(
+            job_id=job_id,
+            chat_id=chat_id,
+            user_id=user_id,
+            file_id=qp["file_id"],
+            file_name=qp["file_name"],
+            status_message_id=status_msg.message_id,
+            chapter_override=tname,
+            cropper=STATE.get_cropper(chat_id),
+            mode="mnet" if STATE.is_mnet_mode(chat_id) else "ai",
+            output_mode="test",
+            ak_pdf_file_id=ak["file_id"] if ak else None,
+            ak_pdf_name=ak["file_name"] if ak else None,
+            sol_pdf_file_id=sol["file_id"] if sol else None,
+            sol_pdf_name=sol["file_name"] if sol else None,
+        )
+        STATE.test_bundles.pop(chat_id, None)
+        STATE.test_multi_mode[chat_id] = False
+        STATE.pending_jobs.append(job)
+        await STATE.queue.put(job)
+        _ensure_worker_started(context.application)
+        await q.edit_message_text(f"🚀 Started building Custom Test from `{qp['file_name']}{extra_txt}`!", parse_mode="Markdown")
 
 
 async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -914,6 +1101,32 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
+    # Multi-PDF Custom Test mode: ask user to confirm the role of every uploaded PDF
+    if is_pdf and STATE.test_multi_mode.get(chat_id):
+        if raw_caption:
+            b = STATE.test_bundles.setdefault(chat_id, {"name": raw_caption, "qp": None, "ak": None, "sol": None})
+            b["name"] = raw_caption
+        tok = uuid.uuid4().hex[:8]
+        STATE.pending_role_pdfs[tok] = {"file_id": doc.file_id, "file_name": fname}
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("📝 Question Paper", callback_data=f"trole:qp:{tok}"),
+                    InlineKeyboardButton("🔑 Answer Key", callback_data=f"trole:ak:{tok}"),
+                ],
+                [
+                    InlineKeyboardButton("💡 Solutions", callback_data=f"trole:sol:{tok}"),
+                    InlineKeyboardButton("🗑 Skip", callback_data=f"trole:skip:{tok}"),
+                ],
+            ]
+        )
+        await update.message.reply_text(
+            f"📄 Received `{fname}`.\nConfirm which file this is:",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
+
     if STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
         job_mode = "mnet"
     else:
@@ -1015,6 +1228,22 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             if job.cancelled:
                 return
             cmd.extend(["--images-zip", str(zip_in_path)])
+        if job.ak_pdf_file_id:
+            ak_in_path = job_dir / (job.ak_pdf_name or "answer_key.pdf")
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading Answer Key {ak_in_path.name}...", _cancel_markup(job.job_id))
+            tg_ak = await app.bot.get_file(job.ak_pdf_file_id)
+            await tg_ak.download_to_drive(custom_path=str(ak_in_path))
+            if job.cancelled:
+                return
+            cmd.extend(["--ak-pdf", str(ak_in_path)])
+        if job.sol_pdf_file_id:
+            sol_in_path = job_dir / (job.sol_pdf_name or "solutions.pdf")
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading Solutions {sol_in_path.name}...", _cancel_markup(job.job_id))
+            tg_sol = await app.bot.get_file(job.sol_pdf_file_id)
+            await tg_sol.download_to_drive(custom_path=str(sol_in_path))
+            if job.cancelled:
+                return
+            cmd.extend(["--sol-pdf", str(sol_in_path)])
         if job.chapter_override:
             cmd.extend(["--chapter", job.chapter_override])
         if selected_models:
@@ -1211,6 +1440,9 @@ def main() -> None:
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
+    app.add_handler(CallbackQueryHandler(handle_test_mode_callback, pattern=r"^tmode:"))
+    app.add_handler(CallbackQueryHandler(handle_test_role_callback, pattern=r"^trole:"))
+    app.add_handler(CallbackQueryHandler(handle_test_multi_callback, pattern=r"^tmulti:"))
     app.add_handler(CallbackQueryHandler(handle_build_noimg_callback, pattern=r"^bnoimg:"))
     app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel:"))

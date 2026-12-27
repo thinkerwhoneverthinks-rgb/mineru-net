@@ -49,6 +49,8 @@ def main() -> int:
     parser.add_argument("--output-mode", default="quizzy", choices=["quizzy", "test"], help="Output HTML type: quizzy or custom test.")
     parser.add_argument("--models", default="", help="Optional comma-separated Gemini model priority list.")
     parser.add_argument("--images-zip", default=None, help="Optional MinerU images zip to embed in /build mode.")
+    parser.add_argument("--ak-pdf", default=None, help="Optional separate Answer Key PDF for multi-PDF tests.")
+    parser.add_argument("--sol-pdf", default=None, help="Optional separate Solutions PDF for multi-PDF tests.")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -90,6 +92,8 @@ def main() -> int:
                 quota_file=Path(args.quota_file) if args.quota_file else None,
                 selected_models=selected_models or None,
                 output_mode=args.output_mode,
+                ak_pdf_path=Path(args.ak_pdf) if args.ak_pdf else None,
+                sol_pdf_path=Path(args.sol_pdf) if args.sol_pdf else None,
             )
     except Exception as exc:
         traceback.print_exc()
