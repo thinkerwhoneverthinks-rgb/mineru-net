@@ -21,9 +21,11 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from ai_v2.extractor import extract_pdf_in_batches
+from ai_v2.extractor import PartialExtractionError, extract_pdf_in_batches
+from ai_v2.prompt_templates import build_ai_chat_prompt, build_partial_progress_payload
 from ai_v2.router import GeminiRouter
 from ai_v2.svg_gen import generate_svgs_for_items
+from render_custom_test_html import quizzy_json_to_custom_test_data, write_custom_test_html
 from render_quizzy_html import write_question_cafe_html
 from telegram_bot.constants import load_dotenv_light
 
@@ -245,14 +247,22 @@ def _verify_and_fix_with_strong_ai(
     doc = fitz.open(pdf_path)
     fixes = 0
     try:
-        # Render up to all scanned question pages (max 16) at 130 DPI for complete global accuracy
-        p_end = min(len(doc), pages_scanned, 16)
-        for p1 in range(1, p_end + 1):
+        # Low-RAM cap for Render Free (512 MB): at most 6 pages at 100 DPI (prevents OOM/silent kills)
+        max_verify_pages = max(1, min(6, int(os.environ.get("AI_V2_VERIFY_MAX_PAGES", "6") or "6")))
+        verify_dpi = max(72, min(110, int(os.environ.get("AI_V2_VERIFY_DPI", "100") or "100")))
+        p_end = min(len(doc), pages_scanned)
+        if p_end <= max_verify_pages:
+            v_pages = list(range(1, p_end + 1))
+        else:
+            step = (p_end - 1) / float(max_verify_pages - 1)
+            v_pages = sorted({max(1, min(p_end, int(round(1 + i * step)))) for i in range(max_verify_pages)})
+        for p1 in v_pages:
             out_p = tmp_dir / f"v_p{p1:02d}.png"
-            doc[p1 - 1].get_pixmap(dpi=130).save(str(out_p))
+            doc[p1 - 1].get_pixmap(dpi=verify_dpi).save(str(out_p))
             pngs.append(out_p)
     finally:
         doc.close()
+        gc.collect()
 
     try:
         prompt = (
@@ -523,6 +533,9 @@ def run_ai_v2_pipeline(
     cropper_key: str = "none",
     api_keys: list[str] | str | None = None,
     allow_env_keys: bool = True,
+    quota_file: Path | None = None,
+    selected_models: list[str] | None = None,
+    output_mode: str = "quizzy",
 ) -> dict[str, Any]:
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
@@ -572,39 +585,126 @@ def run_ai_v2_pipeline(
     if not list(ocr_dir.glob("*_content_list.json")):
         ocr_dir = None  # type: ignore[assignment]
 
-    # Step 2: 3-page batched Gemini extraction with checkpoint/resume
+    initial_quota: dict[str, Any] | None = None
+    if quota_file is not None and quota_file.is_file():
+        try:
+            initial_quota = json.loads(quota_file.read_text(encoding="utf-8"))
+        except Exception:
+            initial_quota = None
+
+    def _flush_quota(state: dict[str, Any] | None = None) -> None:
+        if quota_file is not None:
+            try:
+                quota_file.parent.mkdir(parents=True, exist_ok=True)
+                payload = state if state is not None else router.export_quota_state()
+                quota_file.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
+            except OSError:
+                pass
+
+    # Step 2: 3-page batched Gemini extraction with checkpoint/resume & live quota persistence
     router = GeminiRouter(
         pace_seconds=float(os.environ.get("AI_V2_PACE_SECONDS", "3")),
         on_status=emit,
         api_keys=api_keys,
         allow_env_keys=allow_env_keys,
+        quota_state=initial_quota,
+        selected_models=selected_models,
+        on_quota_change=_flush_quota,
     )
     if not router.has_any_provider():
         raise RuntimeError(
             "No Gemini API key available! Set your own key with /apikey <KEY> (or owner can set GEMINI_API_KEY in env)."
         )
 
-    ordered_qs, ak_map, pages_scanned = extract_pdf_in_batches(
-        pdf_path=pdf_path,
-        ocr_dir=ocr_dir,
-        chapter_title=chapter_title,
-        router=router,
-        work_dir=work_dir,
-        pages_per_batch=int(os.environ.get("AI_V2_PAGES_PER_BATCH", str(pages_per_batch))),
-        on_status=emit,
-    )
-
-    # Step 2b: Strong-tier accuracy verification, auto-fix & 4-point audit pass
+    is_partial = False
+    partial_error = ""
+    partial_files: list[str] = []
+    partial_last_page = 0
+    partial_remaining: list[int] = []
+    total_q_pages = 0
     verify_fixes = 0
-    ordered_qs, ak_map, verify_fixes, ai_checks = _verify_and_fix_with_strong_ai(
-        pdf_path=pdf_path,
-        ordered_qs=ordered_qs,
-        ak_map=ak_map,
-        router=router,
-        work_dir=work_dir,
-        pages_scanned=pages_scanned,
-        emit=emit,
-    )
+    ai_checks: dict[str, str] = {
+        "options_match": "OK",
+        "images_right_place": "OK",
+        "required_media_present": "OK",
+        "no_misplaced_images": "OK",
+        "tables_ok": "OK",
+        "opt_table_last": "OK",
+    }
+
+    try:
+        ordered_qs, ak_map, pages_scanned = extract_pdf_in_batches(
+            pdf_path=pdf_path,
+            ocr_dir=ocr_dir,
+            chapter_title=chapter_title,
+            router=router,
+            work_dir=work_dir,
+            pages_per_batch=int(os.environ.get("AI_V2_PAGES_PER_BATCH", str(pages_per_batch))),
+            on_status=emit,
+        )
+        total_q_pages = pages_scanned
+
+        # Step 2b: Strong-tier accuracy verification, auto-fix & 4-point audit pass (low-RAM capped)
+        ordered_qs, ak_map, verify_fixes, ai_checks = _verify_and_fix_with_strong_ai(
+            pdf_path=pdf_path,
+            ordered_qs=ordered_qs,
+            ak_map=ak_map,
+            router=router,
+            work_dir=work_dir,
+            pages_scanned=pages_scanned,
+            emit=emit,
+        )
+    except PartialExtractionError as pe:
+        is_partial = True
+        partial_error = str(pe)
+        ordered_qs = pe.ordered_qs
+        ak_map = pe.ak_map
+        partial_last_page = pe.last_page_done
+        total_q_pages = pe.total_pages
+        partial_remaining = pe.remaining_pages
+        pages_scanned = max(1, pe.last_page_done)
+        _flush_quota()
+        emit(
+            f"⚠️ Stopped after page {partial_last_page}/{total_q_pages} ({len(ordered_qs)} Qs saved). "
+            "Packaging partial progress + AI chat resume prompt..."
+        )
+        p_slug = slugify(chapter_title)
+        partial_json_p = out_dir / f"{p_slug}_partial_progress.json"
+        partial_payload = build_partial_progress_payload(
+            chapter_title=chapter_title,
+            ordered_qs=ordered_qs,
+            ak_map=ak_map,
+            last_page_done=partial_last_page,
+            total_pages=total_q_pages,
+            remaining_pages=partial_remaining,
+            output_mode=output_mode,
+            error_reason=partial_error,
+        )
+        partial_json_p.write_text(json.dumps(partial_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        partial_files.append(str(partial_json_p))
+        prompt_p = out_dir / f"{p_slug}_RESUME_PROMPT.txt"
+        prompt_p.write_text(
+            build_ai_chat_prompt(
+                chapter_title=chapter_title,
+                output_mode=output_mode,
+                partial_info={
+                    "last_page_done": partial_last_page,
+                    "total_pages": total_q_pages,
+                    "remaining_pages": partial_remaining,
+                    "questions_done": len(ordered_qs),
+                },
+            ),
+            encoding="utf-8",
+        )
+        partial_files.append(str(prompt_p))
+        if ocr_dir is not None:
+            for cl in sorted(ocr_dir.glob("*_content_list.json"))[:1]:
+                partial_files.append(str(cl))
+            for md in sorted(ocr_dir.glob("*.md"))[:1]:
+                partial_files.append(str(md))
+    except Exception:
+        _flush_quota()
+        raise
 
     # Step 3: Prefer MinerU real crops; else 300-DPI crop of Gemini-native box_2d + sanity re-box guard
     emit(f"✂️ [AI v2] Step 3/4: Cropping figures (MinerU-first, {crop_dpi} DPI fallback + sanity check)...")
@@ -656,6 +756,9 @@ def run_ai_v2_pipeline(
     finally:
         doc.close()
         shutil.rmtree(rebox_tmp, ignore_errors=True)
+    # Flush quota after Step 3 so AI call counts from Step 2 are persisted
+    # even if Step 4 or later steps fail.
+    _flush_quota()
     if reboxed_count:
         emit(f"🔁 Re-cropped {reboxed_count} suspicious image(s) using single-page Gemini box_2d.")
 
@@ -664,9 +767,12 @@ def run_ai_v2_pipeline(
     svg_ok = 0
     svg_fallback = 0
     enable_svg = os.environ.get("AI_V2_ENABLE_SVG", "1").strip().lower() not in ("0", "false", "no")
-    if enable_svg and svg_tasks:
-        emit(f"🎨 [AI v2] Step 4/4: Converting {len(svg_tasks)} diagram(s)/graph(s) to vector SVG...")
-        svg_uris, svg_ok, svg_fallback = generate_svgs_for_items(router, svg_tasks, batch_size=4)
+    try:
+        if enable_svg and svg_tasks:
+            emit(f"🎨 [AI v2] Step 4/4: Converting {len(svg_tasks)} diagram(s)/graph(s) to vector SVG...")
+            svg_uris, svg_ok, svg_fallback = generate_svgs_for_items(router, svg_tasks, batch_size=4)
+    finally:
+        _flush_quota()
     shutil.rmtree(svg_tmp_dir, ignore_errors=True)
 
     # Assemble standard QUIZZY JSON from compact schema
@@ -783,8 +889,13 @@ def run_ai_v2_pipeline(
 
     json_path = out_dir / f"{slug}.json"
     html_path = out_dir / f"{slug}.html"
-    json_path.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_question_cafe_html(quizzy_json, html_path, asset_base_dir=out_dir, embed_images=True)
+    if (output_mode or "").lower() == "test":
+        final_json_obj = quizzy_json_to_custom_test_data(quizzy_json, test_name=chapter_title)
+        json_path.write_text(json.dumps(final_json_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_custom_test_html(final_json_obj, html_path, asset_base_dir=out_dir, embed_images=True)
+    else:
+        json_path.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_question_cafe_html(quizzy_json, html_path, asset_base_dir=out_dir, embed_images=True)
     zip_path = _build_zip(out_dir, slug)
 
     qnums = [int(q["n"]) for q in ordered_qs]
@@ -813,10 +924,16 @@ def run_ai_v2_pipeline(
 
     return {
         "ok": True,
+        "partial": is_partial,
+        "partial_error": partial_error[:400] if is_partial else "",
+        "partial_last_page": partial_last_page,
+        "total_pages": total_q_pages,
+        "partial_remaining": partial_remaining,
+        "partial_files": partial_files,
         "pdf_name": pdf_path.name,
         "chapter": chapter_title,
         "slug": slug,
-        "mode": "gemini_v2",
+        "mode": "test_v2" if (output_mode or "").lower() == "test" else "gemini_v2",
         "elapsed_seconds": round(elapsed_s, 1),
         "elapsed_text": _format_elapsed(elapsed_s),
         "total_questions": len(ordered_qs),
@@ -835,11 +952,285 @@ def run_ai_v2_pipeline(
         "quota_text": router.format_usage_line(),
         "compact_summary_html": summary_html,
         "compact_summary": (
-            f"✅ {chapter_title} | Qs: {len(ordered_qs)} | Topics: {len(topic_order)} | "
+            f"{'⚠️ PARTIAL' if is_partial else '✅'} {chapter_title} | Qs: {len(ordered_qs)} | Topics: {len(topic_order)} | "
             f"SVG Qs: {len(svg_qnums)} | Real Image Qs: {len(crop_qnums)} | "
             f"Tables: {len(table_qnums)} stem / {len(opt_table_qnums)} opt | "
             f"Opts: {final_checks['options_match']} | Place: {final_checks['images_right_place']} | "
             f"ReqMedia: {final_checks['required_media_present']} | NoMisplaced: {final_checks['no_misplaced_images']} | "
             f"TablesOK: {final_checks['tables_ok']}"
         ),
+    }
+
+
+def run_mineru_only_pipeline(
+    pdf_path: Path,
+    work_dir: Path,
+    chapter_title: str,
+    on_status: Callable[[str], None] | None = None,
+    output_mode: str = "quizzy",
+) -> dict[str, Any]:
+    """Run ONLY MinerU on the PDF and return its `.json`, `.md`, images zip, and ready AI chat prompt."""
+    t0 = time.time()
+    load_dotenv_light(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+    pdf_path = pdf_path.resolve()
+    ocr_root = work_dir / "ocr"
+    export_dir = work_dir / "mnet_export"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    emit(f"⏳ [MinerU Only] Extracting `{pdf_path.name}` with MinerU...")
+    ocr_dir = ocr_root / pdf_path.stem
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"MinerU failed with exit code {proc.returncode}")
+
+    slug = slugify(chapter_title)
+    files_to_send: list[str] = []
+
+    cl_files = sorted(ocr_dir.glob("*_content_list.json"))
+    if cl_files:
+        dst_cl = export_dir / f"{slug}_mineru.json"
+        shutil.copy2(cl_files[0], dst_cl)
+        files_to_send.append(str(dst_cl))
+
+    md_files = sorted(ocr_dir.glob("*.md"))
+    if md_files:
+        dst_md = export_dir / f"{slug}_mineru.md"
+        shutil.copy2(md_files[0], dst_md)
+        files_to_send.append(str(dst_md))
+
+    prompt_p = export_dir / f"{slug}_AI_CHAT_PROMPT.txt"
+    prompt_p.write_text(build_ai_chat_prompt(chapter_title=chapter_title, output_mode=output_mode), encoding="utf-8")
+    files_to_send.append(str(prompt_p))
+
+    imgs_dir = ocr_dir / "images"
+    if imgs_dir.is_dir():
+        img_files = [p for p in sorted(imgs_dir.iterdir()) if p.is_file()]
+        if img_files:
+            zp = export_dir / f"{slug}_mineru_images.zip"
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for img in img_files:
+                    zf.write(img, arcname=f"images/{img.name}")
+            files_to_send.append(str(zp))
+
+    elapsed_s = time.time() - t0
+    return {
+        "ok": True,
+        "mode": "mineru_only",
+        "output_mode": output_mode,
+        "chapter": chapter_title,
+        "slug": slug,
+        "elapsed_seconds": round(elapsed_s, 1),
+        "elapsed_text": _format_elapsed(elapsed_s),
+        "files_to_send": files_to_send,
+        "compact_summary": (
+            f"📦 MinerU Complete: {chapter_title} ({_format_elapsed(elapsed_s)})\n"
+            "Upload your PDF + MinerU file + AI_CHAT_PROMPT.txt to Gemini chat.\n"
+            "Then send the final JSON back here with /build (or just upload the .json file)!"
+        ),
+    }
+
+
+def build_from_json_pipeline(
+    json_path: Path,
+    work_dir: Path,
+    chapter_title: str | None = None,
+    output_mode: str = "quizzy",
+) -> dict[str, Any]:
+    """Build standalone HTML + ZIP + 4-point summary table directly from an uploaded JSON file."""
+    t0 = time.time()
+    out_dir = work_dir / "quizzy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_text = json_path.read_text(encoding="utf-8", errors="ignore").strip()
+    m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw_text, re.DOTALL | re.IGNORECASE)
+    if m:
+        raw_text = m.group(1).strip()
+    payload = json.loads(raw_text)
+
+    custom_test_ready = None
+    if isinstance(payload, dict) and isinstance(payload.get("qs"), list) and "chapters" not in payload and "sections" not in payload:
+        title = (chapter_title or payload.get("chapter") or json_path.stem).strip()
+        ak_map = {int(k): int(v) for k, v in (payload.get("ak") or {}).items() if str(k).isdigit() and v in (0, 1, 2, 3)}
+        topic_order: list[str] = []
+        topic_buckets: dict[str, list[dict[str, Any]]] = {}
+        for q in payload["qs"]:
+            if not isinstance(q, dict):
+                continue
+            qn = int(q.get("n") or q.get("originalNumber") or 0)
+            tname = str(q.get("t") or q.get("topic") or title).strip()
+            opts = list(q.get("o") or q.get("options") or ["A", "B", "C", "D"])
+            while len(opts) < 4:
+                opts.append("")
+            corr = ak_map.get(qn, q.get("a", q.get("correct")))
+            q_obj = {
+                "id": str(uuid.uuid5(UUID_NS, f"{title}::{qn}")),
+                "originalNumber": qn,
+                "originalOrder": qn,
+                "type": "mcq",
+                "chapter": title,
+                "category": title,
+                "topic": tname,
+                "subtopic": tname,
+                "sub_category": tname,
+                "exam_name": None,
+                "question": str(q.get("q") or q.get("question") or ""),
+                "image_url": q.get("image_url"),
+                "images": q.get("images"),
+                "options": opts[:4],
+                "correct": corr if corr in (0, 1, 2, 3) else None,
+                "answer": None,
+                "explanation": str(q.get("explanation") or ""),
+            }
+            if tname not in topic_buckets:
+                topic_order.append(tname)
+                topic_buckets[tname] = []
+            topic_buckets[tname].append(q_obj)
+        quizzy_json = {
+            "id": slugify(title),
+            "name": title,
+            "displayName": title,
+            "description": f"{title} · {sum(len(v) for v in topic_buckets.values())} Questions",
+            "chapters": [{"id": slugify(title), "name": title, "topics": [{"topic": tn, "questions": topic_buckets[tn]} for tn in topic_order]}],
+        }
+    elif isinstance(payload, dict) and isinstance(payload.get("sections"), list):
+        title = (chapter_title or payload.get("displayName") or payload.get("name") or json_path.stem).strip()
+        output_mode = "test"
+        custom_test_ready = payload
+        quizzy_json = {
+            "id": slugify(title),
+            "name": title,
+            "displayName": title,
+            "chapters": [
+                {
+                    "id": slugify(s.get("name") or title),
+                    "name": s.get("name") or title,
+                    "topics": [
+                        {
+                            "topic": s.get("name") or title,
+                            "questions": [
+                                {
+                                    "originalNumber": q.get("question_number") or i + 1,
+                                    "question": q.get("question") or "",
+                                    "options": q.get("options") or [],
+                                    "correct": q.get("correct"),
+                                    "image_url": q.get("image_url"),
+                                    "images": q.get("images"),
+                                    "optionImages": q.get("optionImages"),
+                                }
+                                for i, q in enumerate(s.get("questions") or [])
+                            ],
+                        }
+                    ],
+                }
+                for s in payload.get("sections") or []
+            ],
+        }
+    else:
+        title = (chapter_title or payload.get("displayName") or payload.get("name") or json_path.stem).strip()
+        payload["id"] = slugify(title)
+        payload["name"] = title
+        payload["displayName"] = title
+        quizzy_json = payload
+
+    slug = slugify(title)
+    out_json_p = out_dir / f"{slug}.json"
+    out_html_p = out_dir / f"{slug}.html"
+    if (output_mode or "").lower() == "test":
+        final_obj = quizzy_json_to_custom_test_data(custom_test_ready or quizzy_json, test_name=title)
+        out_json_p.write_text(json.dumps(final_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_custom_test_html(final_obj, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    else:
+        out_json_p.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_question_cafe_html(quizzy_json, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    zip_path = _build_zip(out_dir, slug)
+
+    all_qs = [
+        q
+        for ch in quizzy_json.get("chapters") or []
+        for t in ch.get("topics") or []
+        for q in t.get("questions") or []
+    ]
+    qnums = [int(q.get("originalNumber") or 0) for q in all_qs if int(q.get("originalNumber") or 0) > 0]
+    missing_q = sorted(set(range(1, max(qnums) + 1)) - set(qnums)) if qnums else []
+    missing_ak = [int(q.get("originalNumber") or 0) for q in all_qs if q.get("correct") not in (0, 1, 2, 3)]
+    topic_count = sum(len(ch.get("topics") or []) for ch in quizzy_json.get("chapters") or [])
+    checks, st_t, opt_t = _run_local_quality_checks(
+        quizzy_json,
+        out_dir,
+        {
+            "options_match": "OK",
+            "images_right_place": "OK",
+            "required_media_present": "OK",
+            "no_misplaced_images": "OK",
+            "tables_ok": "OK",
+            "opt_table_last": "OK",
+        },
+    )
+    svg_qs = sorted(
+        {
+            int(q.get("originalNumber") or 0)
+            for q in all_qs
+            if any(str(x or "").startswith("data:image/svg+xml") for x in ([q.get("image_url")] + list(q.get("images") or []) + list(q.get("optionImages") or [])))
+        }
+    )
+    crop_qs = sorted(
+        {
+            int(q.get("originalNumber") or 0)
+            for q in all_qs
+            if any(str(x or "").strip() and not str(x or "").startswith("data:image/svg+xml") for x in ([q.get("image_url")] + list(q.get("images") or []) + list(q.get("optionImages") or [])))
+        }
+    )
+    elapsed_s = time.time() - t0
+    summary_html = _build_rich_table_html(
+        chapter_title=title,
+        elapsed_text=_format_elapsed(elapsed_s),
+        total_q=len(all_qs),
+        missing_qs=missing_q,
+        missing_ak=missing_ak,
+        topic_count=topic_count,
+        svg_qnums=svg_qs,
+        crop_qnums=crop_qs,
+        table_qnums=st_t,
+        opt_table_qnums=opt_t,
+        checks=checks,
+        usage_line="Built from uploaded JSON (0 AI calls!)",
+    )
+    return {
+        "ok": True,
+        "mode": "build_json",
+        "output_mode": output_mode,
+        "chapter": title,
+        "slug": slug,
+        "html_path": str(out_html_p),
+        "json_path": str(out_json_p),
+        "zip_path": str(zip_path),
+        "compact_summary_html": summary_html,
+        "compact_summary": f"✅ Built {title} from JSON ({len(all_qs)} Qs)",
     }

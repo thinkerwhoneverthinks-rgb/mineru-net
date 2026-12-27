@@ -5,10 +5,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None  # type: ignore[assignment]
 
 
 DEFAULT_MODEL_PREFERENCES = [
@@ -18,12 +26,13 @@ DEFAULT_MODEL_PREFERENCES = [
 ]
 
 SELECTABLE_MODELS: list[tuple[str, str]] = [
-    ("auto", "Auto (Hydrogen → Helium → 3.8 Flash)"),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash (Fast, high limit)"),
+    ("gemini-2.5-flash-lite", "Gemini 2.5 Flash-Lite (Cheapest)"),
+    ("gemini-2.5-pro", "Gemini 2.5 Pro (Best accuracy)"),
+    ("gemini-3-flash-preview", "Gemini 3 Flash Preview"),
+    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
     ("gemini-helium", "Gemini Helium"),
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-    ("gemini-3.6-flash", "Gemini 3.6 Flash"),
-    ("gemini-3-flash", "Gemini 3 Flash"),
 ]
 
 SELECTABLE_CROPPERS: list[tuple[str, str]] = [
@@ -72,6 +81,83 @@ def parse_cropper_from_text(text: str | None) -> str | None:
 
 
 ENCRYPTED_KEY_PREFIX = "MIN_KEY_V1:"
+QUOTA_STATE_PREFIX = "MIN_QUOTA_V1:"
+MODELS_STATE_PREFIX = "MIN_MODELS_V1:"
+
+
+def encode_models_state(models: list[str]) -> str:
+    clean = [m.strip() for m in models if (m or "").strip()]
+    return MODELS_STATE_PREFIX + ",".join(clean)
+
+
+def decode_models_state(text: str | None) -> list[str]:
+    s = (text or "").strip()
+    if MODELS_STATE_PREFIX not in s:
+        return []
+    m = re.search(rf"{re.escape(MODELS_STATE_PREFIX)}([A-Za-z0-9._\-:,]+)", s)
+    if not m:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in m.group(1).split(","):
+        k = part.strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def key_fingerprint(key: str) -> str:
+    """Short non-reversible fingerprint of an API key for quota tracking."""
+    return hashlib.sha256((key or "").strip().encode("utf-8")).hexdigest()[:8]
+
+
+def gemini_quota_date() -> str:
+    """Return today's date in US Pacific Time (when Gemini free-tier RPD resets)."""
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("America/Los_Angeles")).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return datetime.now(timezone(timedelta(hours=-8))).strftime("%Y-%m-%d")
+
+
+def normalize_quota_state(state: dict[str, Any] | None, today: str | None = None) -> dict[str, Any]:
+    """Ensure quota dict has today's date, call counts `c`, and exhausted list `x`."""
+    cur_day = today or gemini_quota_date()
+    if not isinstance(state, dict) or state.get("d") != cur_day:
+        return {"d": cur_day, "c": {}, "x": []}
+    raw_c = state.get("c")
+    calls: dict[str, int] = {}
+    if isinstance(raw_c, dict):
+        for k, v in raw_c.items():
+            try:
+                calls[str(k)] = max(0, int(v))
+            except (TypeError, ValueError):
+                pass
+    raw_x = state.get("x")
+    exhausted = sorted({str(it).strip() for it in raw_x if str(it).strip()}) if isinstance(raw_x, list) else []
+    return {"d": cur_day, "c": calls, "x": exhausted}
+
+
+def encode_quota_state(state: dict[str, Any]) -> str:
+    norm = normalize_quota_state(state, today=str(state.get("d") or "") or None)
+    return QUOTA_STATE_PREFIX + json.dumps(norm, separators=(",", ":"), ensure_ascii=True)
+
+
+def decode_quota_state(text: str | None) -> dict[str, Any] | None:
+    """Extract and normalize MIN_QUOTA_V1:{...} from a pinned message."""
+    s = (text or "").strip()
+    if QUOTA_STATE_PREFIX not in s:
+        return None
+    m = re.search(rf"{re.escape(QUOTA_STATE_PREFIX)}(\{{[^\r\n]+\}})", s)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(1))
+    except json.JSONDecodeError:
+        return None
+    return normalize_quota_state(parsed)
 
 
 def parse_api_keys(raw: str | None) -> list[str]:

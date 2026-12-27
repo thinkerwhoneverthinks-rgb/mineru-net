@@ -304,6 +304,26 @@ def _sanitize_batch(
     return {"last_t": last_t, "qs": clean_qs, "ak": clean_ak}
 
 
+class PartialExtractionError(RuntimeError):
+    """Raised when extraction stops early but at least some pages succeeded."""
+
+    def __init__(
+        self,
+        message: str,
+        ordered_qs: list[dict[str, Any]],
+        ak_map: dict[int, int],
+        last_page_done: int,
+        total_pages: int,
+        remaining_pages: list[int],
+    ) -> None:
+        super().__init__(message)
+        self.ordered_qs = ordered_qs
+        self.ak_map = ak_map
+        self.last_page_done = last_page_done
+        self.total_pages = total_pages
+        self.remaining_pages = remaining_pages
+
+
 def extract_pdf_in_batches(
     pdf_path: Path,
     ocr_dir: Path | None,
@@ -412,10 +432,27 @@ def extract_pdf_in_batches(
 
     q_by_num: dict[int, dict[str, Any]] = {}
     ak_map: dict[int, int] = {}
+    done_pages: set[int] = set()
     cur_topic = chapter_title
     try:
         for ch in chunks:
-            res = run_chunk(ch, cur_topic, allow_split=True)
+            try:
+                res = run_chunk(ch, cur_topic, allow_split=True)
+            except Exception as exc:
+                ordered_partial = [q_by_num[k] for k in sorted(q_by_num)]
+                if ordered_partial or done_pages:
+                    last_done = max(done_pages) if done_pages else 0
+                    remaining = [p for p in all_pages if p not in done_pages]
+                    raise PartialExtractionError(
+                        str(exc),
+                        ordered_qs=ordered_partial,
+                        ak_map=dict(ak_map),
+                        last_page_done=last_done,
+                        total_pages=q_end_page,
+                        remaining_pages=remaining,
+                    ) from exc
+                raise
+            done_pages.update(ch)
             cur_topic = res["last_t"] or cur_topic
             for q in res.get("qs") or []:
                 qn = int(q["n"])

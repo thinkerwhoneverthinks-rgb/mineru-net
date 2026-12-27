@@ -14,7 +14,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from ai_v2.pipeline import run_ai_v2_pipeline
+from ai_v2.pipeline import build_from_json_pipeline, run_ai_v2_pipeline, run_mineru_only_pipeline
 from telegram_bot.constants import load_dotenv_light, parse_api_keys
 
 
@@ -44,6 +44,10 @@ def main() -> int:
     parser.add_argument("--status-file", default=None, help="Optional live status text file.")
     parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
     parser.add_argument("--cropper", default="none", choices=["none", "old_allen", "new_allen"], help="Optional Allen full-cropper for >1 real-image Qs.")
+    parser.add_argument("--quota-file", default=None, help="Optional JSON file for persistent daily Gemini quota state.")
+    parser.add_argument("--mode", default="ai", choices=["ai", "mnet", "build"], help="Pipeline mode: ai (full), mnet (MinerU only), build (JSON -> HTML).")
+    parser.add_argument("--output-mode", default="quizzy", choices=["quizzy", "test"], help="Output HTML type: quizzy or custom test.")
+    parser.add_argument("--models", default="", help="Optional comma-separated Gemini model priority list.")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -52,19 +56,39 @@ def main() -> int:
     chapter_title = (args.chapter or "").strip() or derive_chapter_title_from_pdf(pdf_p)
     user_api_keys = parse_api_keys(os.environ.get("USER_GEMINI_API_KEYS"))
     allow_env_keys = os.environ.get("ALLOW_ENV_GEMINI_KEYS", "1").strip() != "0"
+    selected_models = [m.strip() for m in (args.models or "").split(",") if m.strip()]
 
     try:
-        res = run_ai_v2_pipeline(
-            pdf_path=pdf_p,
-            work_dir=Path(args.work_dir),
-            chapter_title=chapter_title,
-            on_status=lambda m: _emit_status(status_p, m),
-            pages_per_batch=int(os.environ.get("AI_V2_PAGES_PER_BATCH", "3")),
-            crop_dpi=int(os.environ.get("AI_V2_CROP_DPI", "300")),
-            cropper_key=args.cropper,
-            api_keys=user_api_keys or None,
-            allow_env_keys=allow_env_keys,
-        )
+        if args.mode == "mnet":
+            res = run_mineru_only_pipeline(
+                pdf_path=pdf_p,
+                work_dir=Path(args.work_dir),
+                chapter_title=chapter_title,
+                on_status=lambda m: _emit_status(status_p, m),
+                output_mode=args.output_mode,
+            )
+        elif args.mode == "build":
+            res = build_from_json_pipeline(
+                json_path=pdf_p,
+                work_dir=Path(args.work_dir),
+                chapter_title=(args.chapter or "").strip() or None,
+                output_mode=args.output_mode,
+            )
+        else:
+            res = run_ai_v2_pipeline(
+                pdf_path=pdf_p,
+                work_dir=Path(args.work_dir),
+                chapter_title=chapter_title,
+                on_status=lambda m: _emit_status(status_p, m),
+                pages_per_batch=int(os.environ.get("AI_V2_PAGES_PER_BATCH", "3")),
+                crop_dpi=int(os.environ.get("AI_V2_CROP_DPI", "300")),
+                cropper_key=args.cropper,
+                api_keys=user_api_keys or None,
+                allow_env_keys=allow_env_keys,
+                quota_file=Path(args.quota_file) if args.quota_file else None,
+                selected_models=selected_models or None,
+                output_mode=args.output_mode,
+            )
     except Exception as exc:
         traceback.print_exc()
         res = {"ok": False, "error": str(exc), "pdf_name": pdf_p.name}

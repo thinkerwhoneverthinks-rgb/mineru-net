@@ -1,23 +1,28 @@
-"""Lean Telegram bot powered by MinerU draft + Gemini AI v2 (multi-key + encrypted /apikey pin).
+"""Lean Telegram bot powered by MinerU draft + Gemini AI v2.
 
 Features:
 - Sequential asyncio.Queue: upload multiple PDFs -> finishes each completely and sends
-  its `.zip`, standalone `.html`, and a compact summary with 4-point confirmation checks.
-- Runs each PDF inside an isolated subprocess (`worker.py`) for Render Free (512 MB) safety.
-- Webhook mode on Render (`RENDER_EXTERNAL_URL` auto-detected) + `/health` HTTP server;
-  polling mode automatically when running locally.
-- Commands: `/start`, `/apikey`, `/crop`, `/queue`, `/cancel`, `/help`.
+  its `.zip`, standalone `.html`, and a compact summary with 4-point + table audit checks.
+- Isolated subprocess (`worker.py`) per job for Render Free (512 MB) safety.
+- Unified pinned message persists encrypted `/apikey`, `/models` selection, and daily `/quota`
+  usage across Render restarts and redeploys.
+- Partial progress delivery if a model hits quota mid-PDF (sends partial HTML/ZIP +
+  `partial_progress.json` + `RESUME_PROMPT.txt` so zero quota is wasted).
+- Commands: `/start`, `/apikey`, `/models`, `/quota`, `/mnet`, `/build`, `/test`, `/crop`,
+  `/queue`, `/cancel`, `/help`.
 """
 
 from __future__ import annotations
 
 import asyncio
+import html as _html
+import json
 import os
+import re
 import shutil
 import sys
 import time
 import uuid
-import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,12 +44,20 @@ if str(ROOT_DIR) not in sys.path:
 
 from telegram_bot.constants import (
     ENCRYPTED_KEY_PREFIX,
+    MODELS_STATE_PREFIX,
+    QUOTA_STATE_PREFIX,
     SELECTABLE_CROPPERS,
+    SELECTABLE_MODELS,
     cropper_label,
+    decode_models_state,
+    decode_quota_state,
     decrypt_api_key,
+    encode_models_state,
+    encode_quota_state,
     encrypt_api_key,
     load_dotenv_light,
     mask_api_key,
+    normalize_quota_state,
     parse_api_keys,
     parse_cropper_from_text,
     parse_owner_user_ids,
@@ -72,7 +85,6 @@ def _is_authorized(update: Update) -> bool:
 def _is_owner(user_id: int | None) -> bool:
     owners = parse_owner_user_ids()
     if not owners:
-        # Backward-compatible until OWNER_USER_ID / OWNER_USER_IDS is configured in env
         return True
     return user_id in owners
 
@@ -87,20 +99,117 @@ def _encryption_secret() -> str:
     return (os.environ.get("APIKEY_ENCRYPTION_SECRET") or os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
 
 
-async def _load_pinned_user_keys(bot: Any, chat_id: int) -> tuple[list[str], Any]:
-    """Return (decrypted_keys, pinned_message_obj_if_ours)."""
+def _extract_enc_token(text: str) -> str | None:
+    m = re.search(rf"{re.escape(ENCRYPTED_KEY_PREFIX)}[A-Za-z0-9_\-=]+", text or "")
+    return m.group(0) if m else None
+
+
+async def _load_pin_state(
+    bot: Any, chat_id: int
+) -> tuple[list[str], str | None, dict[str, Any] | None, list[str], Any]:
+    """Return (decrypted_keys, raw_enc_token, quota_state, selected_models, pinned_msg_if_ours)."""
     try:
         chat = await bot.get_chat(chat_id)
     except Exception:
-        return [], None
+        return [], None, None, [], None
     pin = getattr(chat, "pinned_message", None)
     text = (getattr(pin, "text", None) or getattr(pin, "caption", None) or "") if pin else ""
-    if ENCRYPTED_KEY_PREFIX not in text:
-        return [], None
-    decrypted = decrypt_api_key(text, _encryption_secret())
-    if not decrypted:
-        return [], pin
-    return parse_api_keys(decrypted), pin
+    if ENCRYPTED_KEY_PREFIX not in text and QUOTA_STATE_PREFIX not in text and MODELS_STATE_PREFIX not in text:
+        return [], None, None, [], None
+
+    enc_token = _extract_enc_token(text)
+    keys: list[str] = []
+    if enc_token:
+        decrypted = decrypt_api_key(enc_token, _encryption_secret())
+        if decrypted:
+            keys = parse_api_keys(decrypted)
+    quota_state = decode_quota_state(text)
+    models = decode_models_state(text)
+    return keys, enc_token, quota_state, models, pin
+
+
+def _format_pin_html(
+    enc_token: str | None,
+    quota_state: dict[str, Any] | None,
+    selected_models: list[str] | None = None,
+) -> str:
+    sections: list[str] = []
+    if enc_token:
+        sections.append(
+            "🔐 <b>Saved Gemini API key (encrypted — keep pinned)</b>\n"
+            f"<code>{_html.escape(enc_token)}</code>\n"
+            "<i>Used only by this bot. Use /apikey clear to remove key.</i>"
+        )
+    if selected_models:
+        encoded_m = encode_models_state(selected_models)
+        sections.append(
+            "🤖 <b>Selected Models</b>\n"
+            f"<code>{_html.escape(encoded_m)}</code>\n"
+            "<i>Use /models to change or reset.</i>"
+        )
+    if quota_state is not None:
+        norm = normalize_quota_state(quota_state, today=str(quota_state.get("d") or "") or None)
+        total_calls = sum(norm["c"].values())
+        ex_models = [x.split(":", 1)[1] if ":" in x else x for x in norm["x"]]
+        ex_line = f" | Exhausted: {', '.join(ex_models)}" if ex_models else ""
+        encoded_q = encode_quota_state(norm)
+        sections.append(
+            f"📊 <b>Gemini Daily Quota ({_html.escape(norm['d'])} PT)</b>\n"
+            f"Requests today: <b>{total_calls}</b>{_html.escape(ex_line)}\n"
+            f"<code>{_html.escape(encoded_q)}</code>\n"
+            "<i>Auto-persists across redeploys. Use /quota to inspect or /quota reset.</i>"
+        )
+    return "\n\n".join(sections)
+
+
+async def _save_pin_state(
+    bot: Any,
+    chat_id: int,
+    enc_token: str | None,
+    quota_state: dict[str, Any] | None,
+    selected_models: list[str] | None = None,
+    existing_pin: Any = None,
+) -> bool:
+    if not enc_token and quota_state is None and not selected_models:
+        if existing_pin is not None:
+            try:
+                await bot.unpin_chat_message(chat_id=chat_id, message_id=existing_pin.message_id)
+            except Exception:
+                pass
+            try:
+                await bot.delete_message(chat_id=chat_id, message_id=existing_pin.message_id)
+            except Exception:
+                pass
+        return True
+
+    pin_text = _format_pin_html(enc_token, quota_state, selected_models)
+    if existing_pin is not None:
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=existing_pin.message_id,
+                text=pin_text,
+                parse_mode="HTML",
+            )
+            return True
+        except Exception:
+            pass
+
+    sent = await bot.send_message(chat_id=chat_id, text=pin_text, parse_mode="HTML")
+    try:
+        await bot.pin_chat_message(chat_id=chat_id, message_id=sent.message_id, disable_notification=True)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_quota_chat_id(job_chat_id: int, user_id: int | None, has_user_keys: bool) -> int:
+    if has_user_keys:
+        return job_chat_id
+    raw = (os.environ.get("QUOTA_CHAT_ID") or "").strip()
+    if raw.lstrip("-").isdigit():
+        return int(raw)
+    return job_chat_id
 
 
 @dataclass
@@ -113,6 +222,8 @@ class PdfJob:
     status_message_id: int
     chapter_override: str | None = None
     cropper: str = "none"
+    mode: str = "ai"          # "ai" | "mnet" | "build"
+    output_mode: str = "quizzy"  # "quizzy" | "test"
     cancelled: bool = False
 
 
@@ -123,10 +234,19 @@ class BotState:
         self.active_proc: asyncio.subprocess.Process | None = None
         self.pending_jobs: list[PdfJob] = []
         self.user_croppers: dict[int, str] = {}
+        self.user_mnet_mode: dict[int, bool] = {}
+        self.user_output_mode: dict[int, str] = {}
+        self.user_pending_name: dict[int, str] = {}
         self.worker_task: asyncio.Task[None] | None = None
 
     def get_cropper(self, chat_id: int) -> str:
         return self.user_croppers.get(chat_id, "none")
+
+    def get_output_mode(self, chat_id: int) -> str:
+        return self.user_output_mode.get(chat_id, "quizzy")
+
+    def is_mnet_mode(self, chat_id: int) -> bool:
+        return self.user_mnet_mode.get(chat_id, False)
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -168,7 +288,7 @@ async def _safe_edit(
         await app.bot.edit_message_text(
             chat_id=chat_id,
             message_id=message_id,
-            text=text,
+            text=text[:4000],
             reply_markup=reply_markup,
         )
     except Exception:
@@ -177,7 +297,20 @@ async def _safe_edit(
 
 async def _send_doc(bot: Any, chat_id: int, file_path: Path, caption: str) -> None:
     with file_path.open("rb") as f:
-        await bot.send_document(chat_id=chat_id, document=f, filename=file_path.name, caption=caption)
+        await bot.send_document(chat_id=chat_id, document=f, filename=file_path.name, caption=caption[:1000])
+
+
+def _models_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
+    sel_set = set(selected)
+    rows: list[list[InlineKeyboardButton]] = []
+    for key, label in SELECTABLE_MODELS:
+        prefix = "✅ " if key in sel_set else "⬜ "
+        rows.append([InlineKeyboardButton(f"{prefix}{label}", callback_data=f"mod:{key}")])
+    rows.append([
+        InlineKeyboardButton("🔄 Reset Default", callback_data="mod:__reset__"),
+        InlineKeyboardButton("Done", callback_data="mod:__done__"),
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -186,20 +319,27 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     uid = update.effective_user.id if update.effective_user else None
     cur_crop = STATE.get_cropper(chat_id)
-    pinned_keys, _pin = await _load_pinned_user_keys(context.bot, chat_id)
+    cur_out = "Custom Test (/test)" if STATE.get_output_mode(chat_id) == "test" else "Quizzy Chapter"
+    cur_mnet = "MinerU Only (/mnet)" if STATE.is_mnet_mode(chat_id) else "Full AI + MinerU"
+    pinned_keys, _enc, quota_state, sel_models, _pin = await _load_pin_state(context.bot, chat_id)
     if pinned_keys:
         key_status = f"Pinned ({len(pinned_keys)} key{'s' if len(pinned_keys) != 1 else ''})"
     elif _is_owner(uid) and _env_gemini_keys():
         key_status = f"Owner env ({len(_env_gemini_keys())} key{'s' if len(_env_gemini_keys()) != 1 else ''})"
     else:
         key_status = "Not set — use `/apikey YOUR_KEY`"
+    norm_q = normalize_quota_state(quota_state)
+    total_today = sum(norm_q["c"].values())
+    models_txt = ", ".join(sel_models) if sel_models else "Auto default chain"
     await update.message.reply_text(
         "👋 *Minerunet Gemini Bot*\n\n"
-        f"Gemini API key: *{key_status}*\n"
-        f"Allen full-cropper: *{cropper_label(cur_crop)}*\n"
-        "Send any PDF (add a caption to set a custom chapter name, or include `old allen` / `new allen`).\n"
-        "• Pipeline: MinerU draft → 3-page Gemini batches → strong verify & 4-point audit → 300 DPI crops + SVGs → HTML + ZIP\n"
-        "• Commands: `/apikey`, `/crop`, `/queue`, `/cancel`, `/help`",
+        f"• Key: *{key_status}*\n"
+        f"• Models: `{models_txt}`\n"
+        f"• Quota today: *{total_today}* calls ({len(norm_q['x'])} exhausted)\n"
+        f"• Pipeline: *{cur_mnet}* · Output: *{cur_out}*\n"
+        f"• Allen cropper: *{cropper_label(cur_crop)}*\n\n"
+        "Send any *PDF* (or a *JSON* from AI chat to build HTML with 0 AI calls).\n"
+        "Commands: `/apikey` `/models` `/quota` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
         parse_mode="Markdown",
     )
 
@@ -212,7 +352,7 @@ async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     raw_arg = " ".join(context.args).strip() if context.args else ""
 
     if not raw_arg:
-        pinned_keys, _pin = await _load_pinned_user_keys(context.bot, chat_id)
+        pinned_keys, _enc, _q, _m, _pin = await _load_pin_state(context.bot, chat_id)
         lines: list[str] = ["🔑 *Gemini API Key Status*"]
         if pinned_keys:
             masked = ", ".join(f"`{mask_api_key(k)}`" for k in pinned_keys)
@@ -222,28 +362,20 @@ async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if _is_owner(uid):
             ek = _env_gemini_keys()
             lines.append(f"• Owner env keys: {len(ek)} configured")
-        lines.append("\nTo set (supports comma-separated multiple keys):\n`/apikey YOUR_GEMINI_KEY`")
-        lines.append("To remove saved pin:\n`/apikey clear`")
+        lines.append("\nSet (supports comma-separated multiple keys):\n`/apikey YOUR_GEMINI_KEY`")
+        lines.append("Remove saved pin:\n`/apikey clear`")
         await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
         return
 
-    # Always delete user's message with plaintext key immediately
     try:
         await update.message.delete()
     except Exception:
         pass
 
     if raw_arg.lower() in ("clear", "delete", "remove", "reset"):
-        _keys, pin = await _load_pinned_user_keys(context.bot, chat_id)
-        if pin is not None:
-            try:
-                await context.bot.unpin_chat_message(chat_id=chat_id, message_id=pin.message_id)
-            except Exception:
-                pass
-            try:
-                await context.bot.delete_message(chat_id=chat_id, message_id=pin.message_id)
-            except Exception:
-                pass
+        _keys, _enc, old_quota, old_models, pin = await _load_pin_state(context.bot, chat_id)
+        if _enc is not None and pin is not None:
+            await _save_pin_state(context.bot, chat_id, None, old_quota, old_models, existing_pin=pin)
             await context.bot.send_message(chat_id=chat_id, text="🗑️ Removed your encrypted Gemini API key pin.")
         else:
             await context.bot.send_message(chat_id=chat_id, text="No saved Gemini API key pin found.")
@@ -259,43 +391,207 @@ async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     enc_token = encrypt_api_key(",".join(keys), _encryption_secret())
-    pin_text = (
-        "🔐 <b>Saved Gemini API key (encrypted — keep pinned)</b>\n"
-        f"<code>{enc_token}</code>\n"
-        "<i>Used only by this bot. Use /apikey clear to remove.</i>"
-    )
-    _old_keys, old_pin = await _load_pinned_user_keys(context.bot, chat_id)
-    updated_existing = False
-    if old_pin is not None:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=old_pin.message_id,
-                text=pin_text,
-                parse_mode="HTML",
-            )
-            updated_existing = True
-        except Exception:
-            updated_existing = False
-
-    if not updated_existing:
-        sent = await context.bot.send_message(chat_id=chat_id, text=pin_text, parse_mode="HTML")
-        try:
-            await context.bot.pin_chat_message(chat_id=chat_id, message_id=sent.message_id, disable_notification=True)
-        except Exception:
-            await context.bot.send_message(
-                chat_id=chat_id,
-                text="⚠️ Could not pin the encrypted key message automatically — please pin the message above manually (and give the bot Pin permission in groups).",
-            )
+    _old_keys, _old_enc, old_quota, old_models, old_pin = await _load_pin_state(context.bot, chat_id)
+    pinned_ok = await _save_pin_state(context.bot, chat_id, enc_token, old_quota, old_models, existing_pin=old_pin)
+    if not pinned_ok:
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="⚠️ Could not pin the encrypted key message automatically — please pin it manually.",
+        )
 
     masked = ", ".join(f"`{mask_api_key(k)}`" for k in keys)
-    warn = ""
-    if not any(k.startswith("AIza") for k in keys):
-        warn = "\n⚠️ Note: Gemini keys usually start with `AIza` — double-check if extraction fails."
     await context.bot.send_message(
         chat_id=chat_id,
         text=f"✅ Saved {len(keys)} Gemini key{'s' if len(keys) != 1 else ''} (encrypted in pin): {masked}\n"
-        "Your message was deleted for security." + warn,
+        "Your message was deleted for security.",
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_models(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    _keys, enc_tok, quota_state, cur_models, pin = await _load_pin_state(context.bot, chat_id)
+
+    if context.args:
+        raw = " ".join(context.args).strip()
+        if raw.lower() in ("reset", "default", "auto", "clear"):
+            await _save_pin_state(context.bot, chat_id, enc_tok, quota_state, [], existing_pin=pin)
+            await update.message.reply_text("🔄 Model list reset to default priority chain (saved in pin).")
+            return
+        parsed = [m.strip() for m in raw.split(",") if m.strip()]
+        if parsed:
+            await _save_pin_state(context.bot, chat_id, enc_tok, quota_state, parsed, existing_pin=pin)
+            await update.message.reply_text(
+                f"✅ Saved {len(parsed)} model(s) in pinned state:\n" + "\n".join(f"• `{m}`" for m in parsed),
+                parse_mode="Markdown",
+            )
+            return
+
+    desc = ", ".join(f"`{m}`" for m in cur_models) if cur_models else "Default chain (tap to customize)"
+    await update.message.reply_text(
+        "🤖 *Select Gemini Models* (saved in pinned message across restarts)\n"
+        f"Current: {desc}\n\n"
+        "You can also pass any custom comma-separated list:\n"
+        "`/models gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.5-pro`",
+        parse_mode="Markdown",
+        reply_markup=_models_keyboard(cur_models),
+    )
+
+
+async def handle_models_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    chat_id = update.effective_chat.id
+    choice = (q.data or "").split(":", 1)[1] if ":" in (q.data or "") else ""
+    _keys, enc_tok, quota_state, cur_models, pin = await _load_pin_state(context.bot, chat_id)
+
+    if choice == "__done__":
+        desc = ", ".join(f"`{m}`" for m in cur_models) if cur_models else "Default chain"
+        await q.edit_message_text(f"✅ Saved model priority: {desc}", parse_mode="Markdown")
+        return
+    if choice == "__reset__":
+        cur_models = []
+    else:
+        if choice in cur_models:
+            cur_models = [m for m in cur_models if m != choice]
+        else:
+            cur_models = list(cur_models) + [choice]
+
+    await _save_pin_state(context.bot, chat_id, enc_tok, quota_state, cur_models, existing_pin=pin)
+    desc = ", ".join(f"`{m}`" for m in cur_models) if cur_models else "Default chain"
+    await q.edit_message_text(
+        "🤖 *Select Gemini Models* (saved in pinned message across restarts)\n"
+        f"Current: {desc}",
+        parse_mode="Markdown",
+        reply_markup=_models_keyboard(cur_models),
+    )
+
+
+async def cmd_quota(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id if update.effective_user else None
+    user_keys, enc_tok, quota_state, sel_models, pin = await _load_pin_state(context.bot, chat_id)
+    target_chat = _resolve_quota_chat_id(chat_id, uid, bool(user_keys))
+    if target_chat != chat_id:
+        _uk2, enc_tok, quota_state, sel_models, pin = await _load_pin_state(context.bot, target_chat)
+
+    arg = " ".join(context.args).strip().lower() if context.args else ""
+    if arg in ("reset", "clear"):
+        fresh = normalize_quota_state(None)
+        await _save_pin_state(context.bot, target_chat, enc_tok, fresh, sel_models, existing_pin=pin)
+        await update.message.reply_text("🔄 Reset today's Gemini quota counters & exhausted model flags.")
+        return
+
+    norm = normalize_quota_state(quota_state)
+    total = sum(norm["c"].values())
+    lines = [f"📊 *Gemini Daily Quota ({norm['d']} PT)*", f"• Total requests today: *{total}*"]
+    if norm["c"]:
+        lines.append("• Calls by key/model:")
+        for k, v in sorted(norm["c"].items()):
+            fp, mod = k.split(":", 1) if ":" in k else ("?", k)
+            ex_mark = " ⛔ exhausted" if k in norm["x"] else ""
+            lines.append(f"  - `{fp}` · `{mod}`: *{v}*{ex_mark}")
+    elif norm["x"]:
+        lines.append("• Exhausted today:")
+        for k in norm["x"]:
+            lines.append(f"  - `{k}` ⛔")
+    else:
+        lines.append("• No calls recorded today yet.")
+    lines.append("\nUse `/quota reset` to clear today's counters & retry exhausted models.")
+    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+async def cmd_mnet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg.lower() in ("off", "stop", "exit"):
+        STATE.user_mnet_mode[chat_id] = False
+        await update.message.reply_text("✅ Switched back to *Full AI + MinerU* mode.", parse_mode="Markdown")
+        return
+    if arg:
+        STATE.user_pending_name[chat_id] = arg
+        STATE.user_mnet_mode[chat_id] = True
+        await update.message.reply_text(
+            f"📦 *MinerU-only mode ON* — next PDF will be exported as *{arg}*.\n"
+            "You'll receive MinerU `.json`, `.md`, images `.zip`, and `AI_CHAT_PROMPT.txt`.\n"
+            "Use `/mnet off` to switch back.",
+            parse_mode="Markdown",
+        )
+        return
+    new_val = not STATE.is_mnet_mode(chat_id)
+    STATE.user_mnet_mode[chat_id] = new_val
+    if new_val:
+        await update.message.reply_text(
+            "📦 *MinerU-only mode ON*\n"
+            "Send your PDF → you'll get MinerU `.json`, `.md`, images `.zip`, and `AI_CHAT_PROMPT.txt`.\n"
+            "Upload your PDF + MinerU file + prompt file to Gemini chat, then send the final `.json` back here with `/build`!\n"
+            "Send `/mnet` again or `/mnet off` to return to full AI mode.",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text("✅ Switched back to *Full AI + MinerU* mode.", parse_mode="Markdown")
+
+
+async def cmd_test(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg.lower() in ("off", "normal", "chapter", "quizzy"):
+        STATE.user_output_mode[chat_id] = "quizzy"
+        STATE.user_pending_name.pop(chat_id, None)
+        await update.message.reply_text("✅ Output mode set back to *Quizzy Chapter*.", parse_mode="Markdown")
+        return
+    if arg:
+        STATE.user_output_mode[chat_id] = "test"
+        STATE.user_pending_name[chat_id] = arg
+        await update.message.reply_text(
+            f"🧪 *Custom Test mode ON* — next file will be built as *{arg}*.\n"
+            "Supports full AI, partial progress resume, `/mnet`, and uploading a final `.json`!\n"
+            "Use `/test off` to switch back to Quizzy Chapter mode.",
+            parse_mode="Markdown",
+        )
+        return
+    new_mode = "quizzy" if STATE.get_output_mode(chat_id) == "test" else "test"
+    STATE.user_output_mode[chat_id] = new_mode
+    if new_mode == "test":
+        await update.message.reply_text(
+            "🧪 *Custom Test mode ON*\n"
+            "Next PDF or `.json` will render the interactive Custom Test HTML (timer, sections, PDF print, summary report).\n"
+            "Tip: set a name anytime with `/test My Test Name` (or PDF/JSON caption).\n"
+            "Use `/test off` to return to Quizzy Chapter mode.",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text("✅ Output mode set back to *Quizzy Chapter*.", parse_mode="Markdown")
+
+
+async def cmd_build(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg:
+        STATE.user_pending_name[chat_id] = arg
+        await update.message.reply_text(
+            f"📥 Next `.json` file you upload will be built as *{arg}* "
+            f"({'Custom Test HTML' if STATE.get_output_mode(chat_id) == 'test' else 'Quizzy Chapter HTML'}).",
+            parse_mode="Markdown",
+        )
+        return
+    await update.message.reply_text(
+        "🛠️ *JSON → HTML Builder (0 AI calls)*\n"
+        "1. Upload the final `.json` produced by Gemini/AI chat (add a caption for a custom name, or run `/build My Name` first).\n"
+        "2. For Custom Test HTML, toggle `/test` first (or use a `sections` JSON).\n"
+        "3. I'll reply with your standalone `.html`, `.zip`, and 4-point + table audit summary!",
         parse_mode="Markdown",
     )
 
@@ -346,11 +642,11 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     lines: list[str] = []
     if STATE.active_job:
-        lines.append(f"▶️ Running: `{STATE.active_job.file_name}` (id: `{STATE.active_job.job_id}`)")
+        lines.append(f"▶️ Running: `{STATE.active_job.file_name}` [{STATE.active_job.mode}/{STATE.active_job.output_mode}] (id: `{STATE.active_job.job_id}`)")
     if STATE.pending_jobs:
         lines.append(f"⏳ Queued ({len(STATE.pending_jobs)}):")
         for i, pj in enumerate(STATE.pending_jobs, 1):
-            lines.append(f"  {i}. `{pj.file_name}` (id: `{pj.job_id}`)")
+            lines.append(f"  {i}. `{pj.file_name}` [{pj.mode}/{pj.output_mode}] (id: `{pj.job_id}`)")
     await update.message.reply_text("\n".join(lines) if lines else "Queue is empty.", parse_mode="Markdown")
 
 
@@ -377,41 +673,68 @@ async def handle_cancel_callback(update: Update, context: ContextTypes.DEFAULT_T
     await q.message.reply_text(msg, parse_mode="Markdown")
 
 
-async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
         return
-    doc = update.message.document if update.message else None
-    if not doc or not (doc.file_name or "").lower().endswith(".pdf"):
-        await update.message.reply_text("Please send a `.pdf` file.", parse_mode="Markdown")
+    doc = update.message.document
+    if not doc:
         return
-
+    fname = (doc.file_name or "").strip()
+    low_name = fname.lower()
     chat_id = update.effective_chat.id
     user_id = update.effective_user.id if update.effective_user else None
+    raw_caption = (update.message.caption or "").strip()
 
-    pinned_keys, _pin = await _load_pinned_user_keys(context.bot, chat_id)
-    has_env_access = _is_owner(user_id) and bool(_env_gemini_keys())
-    if not pinned_keys and not has_env_access:
-        await update.message.reply_text(
-            "🔑 No Gemini API key found for your account.\n"
-            "Set your own key first with:\n`/apikey YOUR_GEMINI_KEY`\n"
-            "(It will be encrypted and stored in a pinned message, and your message will be deleted.)",
-            parse_mode="Markdown",
-        )
+    is_json = low_name.endswith(".json")
+    is_pdf = low_name.endswith(".pdf")
+    if not is_pdf and not is_json:
+        await update.message.reply_text("Please send a `.pdf` or `.json` file.", parse_mode="Markdown")
         return
 
-    job_id = uuid.uuid4().hex[:8]
-    raw_caption = (update.message.caption or "").strip()
+    out_mode = STATE.get_output_mode(chat_id)
+    if "test" in raw_caption.lower().split():
+        out_mode = "test"
+
+    pending_name = STATE.user_pending_name.pop(chat_id, None)
     caption_crop = parse_cropper_from_text(raw_caption)
     chosen_cropper = caption_crop if caption_crop is not None else STATE.get_cropper(chat_id)
-    # Strip cropper keyword from custom chapter name if caption was just 'old allen' / 'new allen'
-    custom_name = raw_caption or None
-    if caption_crop is not None and raw_caption.lower().replace("_", " ") in ("old allen", "new allen", "allen old", "allen new", "off", "none", "no crop", "nocrop"):
-        custom_name = None
 
-    key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
+    custom_name = raw_caption or pending_name or None
+    if caption_crop is not None and raw_caption.lower().replace("_", " ") in (
+        "old allen", "new allen", "allen old", "allen new", "off", "none", "no crop", "nocrop"
+    ):
+        custom_name = pending_name or None
+    if raw_caption.lower() in ("mnet", "mineru"):
+        custom_name = pending_name or None
+
+    if is_json:
+        job_mode = "build"
+    elif STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
+        job_mode = "mnet"
+    else:
+        job_mode = "ai"
+
+    if job_mode == "ai":
+        pinned_keys, _enc, _q, _m, _pin = await _load_pin_state(context.bot, chat_id)
+        has_env_access = _is_owner(user_id) and bool(_env_gemini_keys())
+        if not pinned_keys and not has_env_access:
+            await update.message.reply_text(
+                "🔑 No Gemini API key found.\n"
+                "• Set your own key with `/apikey YOUR_GEMINI_KEY`, OR\n"
+                "• Use `/mnet` for MinerU-only (0 Gemini calls)!",
+                parse_mode="Markdown",
+            )
+            return
+        key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
+    elif job_mode == "mnet":
+        key_tag = "mineru-only"
+    else:
+        key_tag = "json-build"
+
+    job_id = uuid.uuid4().hex[:8]
     pos = len(STATE.pending_jobs) + (1 if STATE.active_job else 0) + 1
     status_msg = await update.message.reply_text(
-        f"📥 Queued #{pos}: {doc.file_name} (gemini: {key_tag}, crop: {cropper_label(chosen_cropper)})"
+        f"📥 Queued #{pos}: {fname} ({job_mode}/{out_mode}, {key_tag})"
         + (f" — as: {custom_name}" if custom_name else ""),
         reply_markup=_cancel_markup(job_id),
     )
@@ -420,10 +743,12 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         chat_id=chat_id,
         user_id=user_id,
         file_id=doc.file_id,
-        file_name=doc.file_name,
+        file_name=fname,
         status_message_id=status_msg.message_id,
         chapter_override=custom_name,
         cropper=chosen_cropper,
+        mode=job_mode,
+        output_mode=out_mode,
     )
     STATE.pending_jobs.append(job)
     await STATE.queue.put(job)
@@ -435,38 +760,56 @@ async def _run_job(app: Application, job: PdfJob) -> None:
     if job_dir.exists():
         shutil.rmtree(job_dir, ignore_errors=True)
     job_dir.mkdir(parents=True, exist_ok=True)
-    pdf_path = job_dir / job.file_name
+    in_path = job_dir / job.file_name
     result_path = job_dir / "result.json"
     status_file = job_dir / "status.txt"
+    quota_file = job_dir / "quota.json"
     stderr_log = job_dir / "stderr.log"
+
+    user_keys, enc_tok, pinned_quota, selected_models, existing_pin = await _load_pin_state(app.bot, job.chat_id)
+    quota_chat_id = _resolve_quota_chat_id(job.chat_id, job.user_id, bool(user_keys))
+    if quota_chat_id != job.chat_id:
+        _uk2, q_enc_tok, pinned_quota, q_models, q_pin = await _load_pin_state(app.bot, quota_chat_id)
+    else:
+        q_enc_tok, q_models, q_pin = enc_tok, selected_models, existing_pin
+
+    initial_quota = normalize_quota_state(pinned_quota)
+    quota_file.write_text(json.dumps(initial_quota, ensure_ascii=True), encoding="utf-8")
 
     try:
         await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading {job.file_name}...", _cancel_markup(job.job_id))
         tg_file = await app.bot.get_file(job.file_id)
-        await tg_file.download_to_drive(custom_path=str(pdf_path))
+        await tg_file.download_to_drive(custom_path=str(in_path))
         if job.cancelled:
             return
 
         cmd = [
             sys.executable,
             str(BOT_DIR / "worker.py"),
-            str(pdf_path),
+            str(in_path),
             "--work-dir",
             str(job_dir / "work"),
             "--result-json",
             str(result_path),
             "--status-file",
             str(status_file),
+            "--quota-file",
+            str(quota_file),
             "--cropper",
             job.cropper,
+            "--mode",
+            job.mode,
+            "--output-mode",
+            job.output_mode,
         ]
         if job.chapter_override:
             cmd.extend(["--chapter", job.chapter_override])
+        if selected_models:
+            cmd.extend(["--models", ",".join(selected_models)])
 
         env = os.environ.copy()
         env["SKIP_RAPIDOCR"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
-        user_keys, _pin = await _load_pinned_user_keys(app.bot, job.chat_id)
         if user_keys:
             env["USER_GEMINI_API_KEYS"] = ",".join(user_keys)
         else:
@@ -476,6 +819,7 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         if not allow_env:
             env.pop("GEMINI_API_KEY", None)
             env.pop("GOOGLE_API_KEY", None)
+
         with stderr_log.open("wb") as err_f:
             proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env, stderr=err_f)
             STATE.active_proc = proc
@@ -501,23 +845,65 @@ async def _run_job(app: Application, job: PdfJob) -> None:
 
         if not result_path.is_file():
             err_tail = stderr_log.read_text(encoding="utf-8", errors="ignore")[-1200:] if stderr_log.is_file() else ""
-            raise RuntimeError(f"Worker exited with code {rc}\n{err_tail}")
+            oom_hint = " (likely out-of-memory kill on Render Free 512MB)" if rc in (137, -9) else ""
+            raise RuntimeError(f"Worker exited with code {rc}{oom_hint}\n{err_tail}")
         res = json.loads(result_path.read_text(encoding="utf-8"))
         if not res.get("ok"):
             raise RuntimeError(res.get("error") or "Processing failed")
 
+        if res.get("mode") == "mineru_only":
+            for fp_str in res.get("files_to_send") or []:
+                fp = Path(fp_str)
+                if fp.is_file():
+                    await _send_doc(app.bot, job.chat_id, fp, f"📄 {fp.name}")
+            await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary"])
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ MinerU Done: {job.file_name}")
+            return
+
         zip_path = Path(res["zip_path"])
         html_path = Path(res["html_path"])
-        await _send_doc(app.bot, job.chat_id, zip_path, f"📦 {res['chapter']} — ZIP bundle")
+        tag = "⚠️ PARTIAL" if res.get("partial") else ("🧪 TEST" if res.get("mode") == "test_v2" or res.get("output_mode") == "test" else "📦")
+        await _send_doc(app.bot, job.chat_id, zip_path, f"{tag} {res['chapter']} — ZIP bundle")
         await _send_doc(app.bot, job.chat_id, html_path, f"🌐 {res['chapter']} — Standalone HTML")
+
+        if res.get("partial"):
+            for fp_str in res.get("partial_files") or []:
+                fp = Path(fp_str)
+                if fp.is_file():
+                    await _send_doc(app.bot, job.chat_id, fp, f"🧩 Partial resume file: {fp.name}")
+            await app.bot.send_message(
+                chat_id=job.chat_id,
+                text=(
+                    f"⚠️ Stopped after page {res.get('partial_last_page')}/{res.get('total_pages')} "
+                    f"({res.get('total_questions')} Qs saved).\n"
+                    f"Reason: {str(res.get('partial_error') or '')[:300]}\n\n"
+                    "Upload your PDF + `partial_progress.json` + `RESUME_PROMPT.txt` to Gemini chat to finish "
+                    "the remaining pages for free, then send the final `.json` back with `/build`!"
+                ),
+            )
+
         if res.get("compact_summary_html"):
             await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary_html"], parse_mode="HTML")
         else:
             await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary"])
-        await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ Done: {job.file_name}")
+        done_label = f"⚠️ Partial Done: {job.file_name}" if res.get("partial") else f"✅ Done: {job.file_name}"
+        await _safe_edit(app, job.chat_id, job.status_message_id, done_label)
     except Exception as exc:
-        await _safe_edit(app, job.chat_id, job.status_message_id, f"❌ Failed: {job.file_name}\n{str(exc)[:600]}")
+        err_msg = f"❌ Failed: {job.file_name}\n{str(exc)[:900]}"
+        await _safe_edit(app, job.chat_id, job.status_message_id, err_msg)
+        # Always send a visible message too so failures never silently disappear
+        try:
+            await app.bot.send_message(chat_id=job.chat_id, text=err_msg)
+        except Exception:
+            pass
     finally:
+        if job.mode == "ai" and quota_file.is_file():
+            try:
+                updated_q = normalize_quota_state(json.loads(quota_file.read_text(encoding="utf-8")))
+                if updated_q != initial_quota or q_pin is None:
+                    await _save_pin_state(app.bot, quota_chat_id, q_enc_tok, updated_q, q_models, existing_pin=q_pin)
+            except Exception as q_exc:
+                print(f"[BOT] Could not save pinned quota state: {q_exc}", flush=True)
         shutil.rmtree(job_dir, ignore_errors=True)
 
 
@@ -540,7 +926,6 @@ async def _worker_loop(app: Application) -> None:
 
 
 def _ensure_worker_started(app: Application) -> None:
-    """Start the sequential queue consumer if not already running (fixes webhook mode!)."""
     if STATE.worker_task is None or STATE.worker_task.done():
         STATE.worker_task = asyncio.create_task(_worker_loop(app))
         print("[BOT] Queue worker loop started.", flush=True)
@@ -549,12 +934,17 @@ def _ensure_worker_started(app: Application) -> None:
 async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
-            BotCommand("start", "Intro & usage"),
+            BotCommand("start", "Intro & current settings"),
             BotCommand("apikey", "Set/view/clear encrypted Gemini API key"),
+            BotCommand("models", "Select Gemini models (saved in pin)"),
+            BotCommand("quota", "View/reset today's pinned Gemini quota"),
+            BotCommand("mnet", "MinerU-only export + AI chat prompt"),
+            BotCommand("test", "Toggle Custom Test HTML mode"),
+            BotCommand("build", "Build HTML/ZIP from uploaded JSON"),
             BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
-            BotCommand("help", "How to use the bot"),
-            BotCommand("queue", "Show running & queued PDFs"),
+            BotCommand("queue", "Show running & queued jobs"),
             BotCommand("cancel", "Cancel running or queued job"),
+            BotCommand("help", "How to use the bot"),
         ]
     )
     _ensure_worker_started(app)
@@ -599,12 +989,25 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("apikey", cmd_apikey))
+    app.add_handler(CommandHandler("models", cmd_models))
+    app.add_handler(CommandHandler("quota", cmd_quota))
+    app.add_handler(CommandHandler("mnet", cmd_mnet))
+    app.add_handler(CommandHandler("test", cmd_test))
+    app.add_handler(CommandHandler("build", cmd_build))
     app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
     app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel:"))
-    app.add_handler(MessageHandler(filters.Document.PDF | filters.Document.FileExtension("pdf"), handle_pdf))
+    app.add_handler(
+        MessageHandler(
+            filters.Document.PDF
+            | filters.Document.FileExtension("pdf")
+            | filters.Document.FileExtension("json"),
+            handle_document,
+        )
+    )
 
     render_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
     if render_url:
