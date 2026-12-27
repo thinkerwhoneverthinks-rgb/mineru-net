@@ -1062,11 +1062,27 @@ def build_from_json_pipeline(
     work_dir: Path,
     chapter_title: str | None = None,
     output_mode: str = "quizzy",
+    images_zip_path: Path | None = None,
 ) -> dict[str, Any]:
     """Build standalone HTML + ZIP + 4-point summary table directly from an uploaded JSON file."""
     t0 = time.time()
     out_dir = work_dir / "quizzy"
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Extract any supplied MinerU images zip safely into out_dir/images/
+    extracted_imgs = 0
+    if images_zip_path is not None and images_zip_path.is_file():
+        imgs_dest = out_dir / "images"
+        imgs_dest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(images_zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                fname = Path(info.filename).name
+                if not fname or Path(fname).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"):
+                    continue
+                (imgs_dest / fname).write_bytes(zf.read(info.filename))
+                extracted_imgs += 1
 
     raw_text = json_path.read_text(encoding="utf-8", errors="ignore").strip()
     m = re.match(r"^```(?:json)?\s*(.*?)\s*```$", raw_text, re.DOTALL | re.IGNORECASE)
@@ -1220,7 +1236,10 @@ def build_from_json_pipeline(
         table_qnums=st_t,
         opt_table_qnums=opt_t,
         checks=checks,
-        usage_line="Built from uploaded JSON (0 AI calls!)",
+        usage_line=(
+            f"Built from uploaded JSON (0 AI calls!)"
+            + (f" | paired {extracted_imgs} image(s) from zip" if extracted_imgs else "")
+        ),
     )
     return {
         "ok": True,

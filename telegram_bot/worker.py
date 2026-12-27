@@ -48,6 +48,7 @@ def main() -> int:
     parser.add_argument("--mode", default="ai", choices=["ai", "mnet", "build"], help="Pipeline mode: ai (full), mnet (MinerU only), build (JSON -> HTML).")
     parser.add_argument("--output-mode", default="quizzy", choices=["quizzy", "test"], help="Output HTML type: quizzy or custom test.")
     parser.add_argument("--models", default="", help="Optional comma-separated Gemini model priority list.")
+    parser.add_argument("--images-zip", default=None, help="Optional MinerU images zip to embed in /build mode.")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -73,6 +74,7 @@ def main() -> int:
                 work_dir=Path(args.work_dir),
                 chapter_title=(args.chapter or "").strip() or None,
                 output_mode=args.output_mode,
+                images_zip_path=Path(args.images_zip) if args.images_zip else None,
             )
         else:
             res = run_ai_v2_pipeline(

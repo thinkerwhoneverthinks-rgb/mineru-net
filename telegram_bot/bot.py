@@ -224,6 +224,8 @@ class PdfJob:
     cropper: str = "none"
     mode: str = "ai"          # "ai" | "mnet" | "build"
     output_mode: str = "quizzy"  # "quizzy" | "test"
+    images_zip_file_id: str | None = None
+    images_zip_name: str | None = None
     cancelled: bool = False
 
 
@@ -237,6 +239,7 @@ class BotState:
         self.user_mnet_mode: dict[int, bool] = {}
         self.user_output_mode: dict[int, str] = {}
         self.user_pending_name: dict[int, str] = {}
+        self.pending_build_json: dict[int, dict[str, Any]] = {}
         self.worker_task: asyncio.Task[None] | None = None
 
     def get_cropper(self, chat_id: int) -> str:
@@ -673,6 +676,71 @@ async def handle_cancel_callback(update: Update, context: ContextTypes.DEFAULT_T
     await q.message.reply_text(msg, parse_mode="Markdown")
 
 
+def _count_local_image_refs(text: str) -> int:
+    return len(set(re.findall(r"images/[A-Za-z0-9_.\-]+\.(?:png|jpg|jpeg|webp|svg|gif)", text or "", re.IGNORECASE)))
+
+
+async def _enqueue_build_job(
+    update_or_msg: Any,
+    app: Application,
+    chat_id: int,
+    user_id: int | None,
+    json_file_id: str,
+    json_file_name: str,
+    custom_name: str | None,
+    out_mode: str,
+    images_zip_file_id: str | None = None,
+    images_zip_name: str | None = None,
+) -> None:
+    job_id = uuid.uuid4().hex[:8]
+    pos = len(STATE.pending_jobs) + (1 if STATE.active_job else 0) + 1
+    img_note = f" + {images_zip_name}" if images_zip_name else " (no zip)"
+    status_msg = await update_or_msg.reply_text(
+        f"📥 Queued #{pos}: {json_file_name}{img_note} (build/{out_mode})"
+        + (f" — as: {custom_name}" if custom_name else ""),
+        reply_markup=_cancel_markup(job_id),
+    )
+    job = PdfJob(
+        job_id=job_id,
+        chat_id=chat_id,
+        user_id=user_id,
+        file_id=json_file_id,
+        file_name=json_file_name,
+        status_message_id=status_msg.message_id,
+        chapter_override=custom_name,
+        mode="build",
+        output_mode=out_mode,
+        images_zip_file_id=images_zip_file_id,
+        images_zip_name=images_zip_name,
+    )
+    STATE.pending_jobs.append(job)
+    await STATE.queue.put(job)
+    _ensure_worker_started(app)
+
+
+async def handle_build_noimg_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not q:
+        return
+    await q.answer()
+    chat_id = update.effective_chat.id
+    pending = STATE.pending_build_json.pop(chat_id, None)
+    if not pending:
+        await q.edit_message_text("This pending JSON build already started or expired.")
+        return
+    await q.edit_message_text(f"Building `{pending['file_name']}` without images zip...", parse_mode="Markdown")
+    await _enqueue_build_job(
+        q.message,
+        context.application,
+        chat_id=chat_id,
+        user_id=pending.get("user_id"),
+        json_file_id=pending["file_id"],
+        json_file_name=pending["file_name"],
+        custom_name=pending.get("custom_name"),
+        out_mode=pending.get("out_mode", "quizzy"),
+    )
+
+
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update) or not update.message:
         return
@@ -687,15 +755,16 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     is_json = low_name.endswith(".json")
     is_pdf = low_name.endswith(".pdf")
-    if not is_pdf and not is_json:
-        await update.message.reply_text("Please send a `.pdf` or `.json` file.", parse_mode="Markdown")
+    is_zip = low_name.endswith(".zip")
+    if not is_pdf and not is_json and not is_zip:
+        await update.message.reply_text("Please send a `.pdf`, `.json`, or images `.zip` file.", parse_mode="Markdown")
         return
 
     out_mode = STATE.get_output_mode(chat_id)
     if "test" in raw_caption.lower().split():
         out_mode = "test"
 
-    pending_name = STATE.user_pending_name.pop(chat_id, None)
+    pending_name = STATE.user_pending_name.pop(chat_id, None) if not is_zip else None
     caption_crop = parse_cropper_from_text(raw_caption)
     chosen_cropper = caption_crop if caption_crop is not None else STATE.get_cropper(chat_id)
 
@@ -707,9 +776,111 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if raw_caption.lower() in ("mnet", "mineru"):
         custom_name = pending_name or None
 
+    reply_doc = getattr(getattr(update.message, "reply_to_message", None), "document", None)
+    reply_name = (getattr(reply_doc, "file_name", None) or "").lower() if reply_doc else ""
+
+    # Case A: User uploaded a MinerU images `.zip`
+    if is_zip:
+        pending_j = STATE.pending_build_json.pop(chat_id, None)
+        if pending_j:
+            await _enqueue_build_job(
+                update.message,
+                context.application,
+                chat_id=chat_id,
+                user_id=user_id,
+                json_file_id=pending_j["file_id"],
+                json_file_name=pending_j["file_name"],
+                custom_name=pending_j.get("custom_name") or custom_name,
+                out_mode=pending_j.get("out_mode") or out_mode,
+                images_zip_file_id=doc.file_id,
+                images_zip_name=fname,
+            )
+            return
+        if reply_doc and reply_name.endswith(".json"):
+            await _enqueue_build_job(
+                update.message,
+                context.application,
+                chat_id=chat_id,
+                user_id=user_id,
+                json_file_id=reply_doc.file_id,
+                json_file_name=reply_doc.file_name,
+                custom_name=custom_name,
+                out_mode=out_mode,
+                images_zip_file_id=doc.file_id,
+                images_zip_name=fname,
+            )
+            return
+        await update.message.reply_text(
+            "📦 Got your images `.zip`! Now *reply to it with your final `.json`* file to build the HTML.",
+            parse_mode="Markdown",
+        )
+        return
+
+    # Case B: User uploaded a `.json` file -> pair with replied `.zip`, ask for `.zip` if refs found, or build right away
     if is_json:
-        job_mode = "build"
-    elif STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
+        if reply_doc and reply_name.endswith(".zip"):
+            await _enqueue_build_job(
+                update.message,
+                context.application,
+                chat_id=chat_id,
+                user_id=user_id,
+                json_file_id=doc.file_id,
+                json_file_name=fname,
+                custom_name=custom_name,
+                out_mode=out_mode,
+                images_zip_file_id=reply_doc.file_id,
+                images_zip_name=reply_doc.file_name,
+            )
+            return
+
+        # Quick lightweight scan to see if the JSON references MinerU `images/...` files
+        ref_count = 0
+        tmp_scan = JOBS_DIR / f"scan_{uuid.uuid4().hex[:8]}.json"
+        try:
+            tg_f = await context.bot.get_file(doc.file_id)
+            await tg_f.download_to_drive(custom_path=str(tmp_scan))
+            ref_count = _count_local_image_refs(tmp_scan.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            ref_count = 0
+        finally:
+            try:
+                tmp_scan.unlink()
+            except OSError:
+                pass
+
+        if ref_count > 0:
+            STATE.pending_build_json[chat_id] = {
+                "file_id": doc.file_id,
+                "file_name": fname,
+                "custom_name": custom_name,
+                "out_mode": out_mode,
+                "user_id": user_id,
+            }
+            kb = InlineKeyboardMarkup(
+                [[InlineKeyboardButton("⚡ Build without images", callback_data="bnoimg:go")]]
+            )
+            await update.message.reply_text(
+                f"🖼️ Found *{ref_count}* MinerU image reference(s) (`images/...`) in `{fname}`.\n\n"
+                "Please **send or reply with your `*_mineru_images.zip` file** so I can embed every image into the HTML!\n"
+                "Or tap below to build without images.",
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+            return
+
+        await _enqueue_build_job(
+            update.message,
+            context.application,
+            chat_id=chat_id,
+            user_id=user_id,
+            json_file_id=doc.file_id,
+            json_file_name=fname,
+            custom_name=custom_name,
+            out_mode=out_mode,
+        )
+        return
+
+    if STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
         job_mode = "mnet"
     else:
         job_mode = "ai"
@@ -802,6 +973,14 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             "--output-mode",
             job.output_mode,
         ]
+        if job.images_zip_file_id:
+            zip_in_path = job_dir / (job.images_zip_name or "images.zip")
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading images zip {zip_in_path.name}...", _cancel_markup(job.job_id))
+            tg_zip = await app.bot.get_file(job.images_zip_file_id)
+            await tg_zip.download_to_drive(custom_path=str(zip_in_path))
+            if job.cancelled:
+                return
+            cmd.extend(["--images-zip", str(zip_in_path)])
         if job.chapter_override:
             cmd.extend(["--chapter", job.chapter_override])
         if selected_models:
@@ -998,13 +1177,15 @@ def main() -> None:
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
+    app.add_handler(CallbackQueryHandler(handle_build_noimg_callback, pattern=r"^bnoimg:"))
     app.add_handler(CallbackQueryHandler(handle_crop_callback, pattern=r"^crop:"))
     app.add_handler(CallbackQueryHandler(handle_cancel_callback, pattern=r"^cancel:"))
     app.add_handler(
         MessageHandler(
             filters.Document.PDF
             | filters.Document.FileExtension("pdf")
-            | filters.Document.FileExtension("json"),
+            | filters.Document.FileExtension("json")
+            | filters.Document.FileExtension("zip"),
             handle_document,
         )
     )
