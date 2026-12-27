@@ -347,6 +347,40 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    await update.message.reply_text(
+        "📖 *Minerunet Bot — Complete Help Guide*\n\n"
+        "*1. Quick Conversion (Full AI)*\n"
+        "• Send any `.pdf` → MinerU draft + Gemini extraction + 4-point & table audit → standalone `.html`, `.zip`, and summary table.\n"
+        "• Add a caption on the PDF to set a custom chapter name (or include `old allen` / `new allen`).\n"
+        "• If quota runs out mid-PDF, the bot *saves & sends partial progress* (`.html`, `.zip`, `partial_progress.json`, `RESUME_PROMPT.txt`) so zero quota is wasted.\n\n"
+        "*2. Free Workflow: `/mnet` → Gemini Chat → `/build`*\n"
+        "• `/mnet` — toggle MinerU-only mode (0 Gemini calls). Optional: `/mnet Chapter Name` or `/mnet off`.\n"
+        "• Upload *3 files* to Gemini chat: *PDF* + `*_mineru.json` + `*_AI_CHAT_PROMPT.txt` (do NOT upload `*_mineru_images.zip` to Gemini).\n"
+        "• Send the final `.json` back here (or reply to `*_mineru_images.zip` with your `.json`).\n"
+        "• If your JSON references `images/...` files, the bot will ask you to send/reply with `*_mineru_images.zip` (or tap *Build without images*).\n"
+        "• `/build Name` — set custom name for the next `.json` upload.\n\n"
+        "*3. Custom Test Mode (`/test`)*\n"
+        "• `/test` — toggle interactive Custom Test HTML output (timer, sections, mark for review, resume, attempts, PDF print, summary report).\n"
+        "• `/test My Test Name` — set name; `/test off` — switch back to Quizzy Chapter mode.\n"
+        "• Works with Full AI, partial resume, `/mnet`, and `/build`!\n\n"
+        "*4. API Key, Models & Quota (Saved in Pin)*\n"
+        "• `/apikey YOUR_KEY` — encrypts your Gemini key(s) in a pinned message & deletes your message. Supports comma-separated multiple keys. `/apikey clear` removes it.\n"
+        "• `/models` — pick which Gemini models to use (inline toggles, or `/models m1,m2`, `/models reset`). Persists across restarts.\n"
+        "• `/quota` — view today's request counts & exhausted models (US Pacific reset). `/quota reset` clears counters.\n\n"
+        "*5. Cropping & Queue*\n"
+        "• `/crop` — choose Allen full-cropper (Off / Old / New) for questions with `>1` real raster image or image-tables.\n"
+        "• `/queue` — show running & queued jobs.\n"
+        "• `/cancel [job_id]` — cancel the active or queued job.\n\n"
+        "*Tips*\n"
+        "• Keep the bot's pinned message pinned so your encrypted key, model list, and quota survive redeploys.\n"
+        "• For PDFs where you only want chapter HTML, keep `/test off`.",
+        parse_mode="Markdown",
+    )
+
+
 async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update) or not update.message:
         return
@@ -1166,7 +1200,7 @@ def main() -> None:
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     app = Application.builder().token(token).post_init(_post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("apikey", cmd_apikey))
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("quota", cmd_quota))
