@@ -14,7 +14,12 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from ai_v2.pipeline import build_from_json_pipeline, run_ai_v2_pipeline, run_mineru_only_pipeline
+from ai_v2.pipeline import (
+    build_from_json_pipeline,
+    run_ai_v2_pipeline,
+    run_mineru_only_pipeline,
+    run_v3_mineru_draft_pipeline,
+)
 from telegram_bot.constants import load_dotenv_light, parse_api_keys
 
 
@@ -45,7 +50,7 @@ def main() -> int:
     parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
     parser.add_argument("--cropper", default="none", choices=["none", "old_allen", "new_allen"], help="Optional Allen full-cropper for >1 real-image Qs.")
     parser.add_argument("--quota-file", default=None, help="Optional JSON file for persistent daily Gemini quota state.")
-    parser.add_argument("--mode", default="ai", choices=["ai", "mnet", "build"], help="Pipeline mode: ai (full), mnet (MinerU only), build (JSON -> HTML).")
+    parser.add_argument("--mode", default="ai", choices=["ai", "mnet", "v3", "build"], help="Pipeline mode: ai (full), mnet (MinerU only), v3 (MinerU draft + check), build (JSON -> HTML).")
     parser.add_argument("--output-mode", default="quizzy", choices=["quizzy", "test"], help="Output HTML type: quizzy or custom test.")
     parser.add_argument("--models", default="", help="Optional comma-separated Gemini model priority list.")
     parser.add_argument("--images-zip", default=None, help="Optional MinerU images zip to embed in /build mode.")
@@ -64,6 +69,14 @@ def main() -> int:
     try:
         if args.mode == "mnet":
             res = run_mineru_only_pipeline(
+                pdf_path=pdf_p,
+                work_dir=Path(args.work_dir),
+                chapter_title=chapter_title,
+                on_status=lambda m: _emit_status(status_p, m),
+                output_mode=args.output_mode,
+            )
+        elif args.mode == "v3":
+            res = run_v3_mineru_draft_pipeline(
                 pdf_path=pdf_p,
                 work_dir=Path(args.work_dir),
                 chapter_title=chapter_title,

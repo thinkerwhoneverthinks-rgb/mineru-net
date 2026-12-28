@@ -209,3 +209,98 @@ def build_partial_progress_payload(
     elif mineru_markdown:
         payload["mineru_markdown"] = mineru_markdown
     return payload
+
+
+def build_v3_check_prompt(
+    chapter_title: str,
+    output_mode: str = "quizzy",
+    chunk_info: dict[str, Any] | None = None,
+    topic_count: int = 0,
+    topics: list[str] | None = None,
+) -> str:
+    """Prompt for v3 (Gemini Check): Gemini inspects the attached PDF + draft JSON
+    and outputs ONLY compact patch JSON boxes (<= 3,000 chars per box), never rewriting
+    the full JSON."""
+    is_test = (output_mode or "").lower() == "test"
+    chunk_line = ""
+    chunk_num = 1
+    if chunk_info:
+        chunk_num = int(chunk_info.get("chunk_index", 1))
+        ct = chunk_info.get("total_chunks", 1)
+        pr = chunk_info.get("page_range", "?")
+        tp = chunk_info.get("total_pages", "?")
+        chunk_line = f"""
+=== CHUNK {chunk_num} OF {ct} (PDF pages {pr} of {tp}) ===
+- Check ONLY the questions printed on pages {pr} (plus any Answer Key on these pages).
+- Verify whether any question on pages {pr} is MISSING from `qs` — if so, emit `add_missing`.
+"""
+    topics_preview = ", ".join(topics or []) or "(none detected yet)"
+
+    return f"""You are a STRICT, THOROUGH proofreader auditing a draft NEET/JEE Quizzy JSON against the attached PDF.
+Title: {chapter_title}
+Mode: {"Custom Test (/test)" if is_test else "Quizzy Chapter"}
+Draft topics detected ({topic_count}): {topics_preview}
+{chunk_line}
+=== ANALYZE VERY CAREFULLY (DO NOT RUSH OR SKIM) ===
+1. Compare EVERY single question in `qs` word-by-word, symbol-by-symbol, and number-by-number against the actual PDF page.
+2. Do NOT rewrite the full JSON or repeat questions that are already correct!
+3. Output ONLY the mistakes/fixes as compact patch objects inside copyable JSON boxes.
+4. Check ALL of the following on every single question:
+   - **Stem text & LaTeX**: missing/extra/wrong words, OCR typos, broken `$...$` equations, wrong signs/powers/subscripts/units.
+   - **Options (0..3)**: exact printed (a)-(d) / (1)-(4) order, never swapped, no merged/truncated options, no missing words.
+   - **Topics & Topic Count (CRITICAL)**: verify the EXACT printed topic/subtopic headings in the PDF AND verify the total number of topics (`topic_count`). Fix wrong/header-noise topics with `rename_topic` or `set_topic`.
+   - **HTML Tables (check ALL 3 patterns visually)**:
+     - (A) `stem_table`: Match-the-Column / data table inside `question` (real options kept).
+     - (B) `option_matrix`: 4 options in table form — 4-row table with `<th>Option</th>` first at the **VERY END** of `question` (after any image/SVG) and `options: ["A","B","C","D"]`.
+     - (C) `per_option_table`: each of the 4 options is its own mini HTML `<table>`.
+   - **Images & Diagrams**:
+     - Verify every image (`image_url`/`images`) is attached to the RIGHT question number and no required diagram is missing.
+     - Move misplaced images (`action: "move"`), attach missing MinerU image paths (`action: "attach"`), or remove junk/watermarks (`action: "remove"`).
+     - Complex illustrations / biology figures → keep MinerU's cropped image (`action: "keep_image"`).
+     - Simple 2D graphs / circuits / geometry → convert to clean inline SVG (`action: "to_svg"`). **If the SVG is too long to fit inside a 3,000-character box**, split it cleanly across 2+ parts using `action: "to_svg_part"`!
+   - **Answer Key**: verify every question's `correct` (0-based: a/1→0, b/2→1, c/3→2, d/4→3) against the Answer Key table.
+   - **Missing / Extra Qs**: add completely missing questions with `add_missing`; remove duplicate/header junk with `delete_question`.
+
+=== DUPLICATE WORD SAFETY RULE ===
+When using `"op": "replace"`, ALWAYS include **2–4 surrounding words** in `"find"` so it uniquely matches the exact spot.
+If the exact phrase still appears more than once in the same field, add `"occurrence": 1` (or `2`, `3`, etc.).
+
+=== STRICT MOBILE COPY BOX FORMAT (MAX 3,000 CHARS PER BOX) ===
+- Output your patches in **one or more fenced ```json ... ``` code blocks**.
+- **EVERY single code block MUST be <= 3,000 characters** (so it copies cleanly on a phone).
+- You may output as many boxes as needed (`box: 1, 2, 3, ...`) — never truncate or drop a fix to fit one box!
+- Exact format for each box:
+```json
+{{"chunk":{chunk_num},"box":1,"patches":[
+  {{"q":12,"op":"replace","field":"question","find":"uniform velocitv of","replace":"uniform velocity of"}},
+  {{"q":12,"op":"replace","field":"option","idx":2,"find":"$2m$","replace":"$2\\\\,\\\\mathrm{{m}}$","occurrence":1}},
+  {{"q":15,"op":"set_option","idx":0,"value":"Both (A) and (B)"}},
+  {{"q":18,"op":"set_question","value":"...full stem only if badly broken..."}},
+  {{"q":19,"op":"set_topic","value":"Exact Printed Heading"}},
+  {{"op":"rename_topic","old":"Wrong Header","new":"Exact Printed Heading"}},
+  {{"q":22,"op":"set_correct","value":1}},
+  {{"q":25,"op":"set_table","table_type":"option_matrix","html":"<table><thead><tr><th>Option</th>...</tr></thead><tbody>...</tbody></table>","options":["A","B","C","D"]}},
+  {{"q":28,"op":"set_table","table_type":"stem_table","html":"<table>...</table>"}},
+  {{"q":29,"op":"set_table","table_type":"per_option_table","options":["<table>...</table>","<table>...</table>","<table>...</table>","<table>...</table>"]}},
+  {{"q":30,"op":"image","action":"move","from_q":31,"image":"images/abc.png"}},
+  {{"q":32,"op":"image","action":"attach","image":"images/xyz.png","target":"question"}},
+  {{"q":33,"op":"image","action":"remove","image":"images/junk.png"}},
+  {{"q":34,"op":"image","action":"to_svg","svg":"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 120'>...</svg>"}},
+  {{"q":35,"op":"image","action":"to_svg_part","part":1,"total_parts":2,"target":"question","svg_chunk":"<svg ...first half..."}},
+  {{"q":35,"op":"image","action":"to_svg_part","part":2,"total_parts":2,"target":"question","svg_chunk":"...second half...</svg>"}},
+  {{"q":45,"op":"add_missing","data":{{"n":45,"t":"Topic","q":"Stem","o":["A","B","C","D"],"a":0}}}},
+  {{"q":99,"op":"delete_question"}}
+]}}
+```
+*(If a question has NO mistakes, emit NO patch for it. If the entire chunk has zero mistakes, return `{{"chunk":{chunk_num},"box":1,"patches":[]}}`.)*
+
+=== SHORT SUMMARY TABLE AFTER ALL BOXES ===
+Below the last box, print a compact Summary Table confirming:
+- Questions checked & any missing/deleted Q#
+- Topic count verified (`<N>` topics) & exact topic names / renames made
+- Total patches & boxes (`<P>` fixes across `<B>` boxes)
+- Tables / Option-matrices checked (Q# list)
+- Images checked / moved / converted to SVG (including any 2-part SVGs)
+- Answer key checked / missing
+"""
+

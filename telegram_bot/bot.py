@@ -242,6 +242,8 @@ class BotState:
         self.pending_jobs: list[PdfJob] = []
         self.user_croppers: dict[int, str] = {}
         self.user_mnet_mode: dict[int, bool] = {}
+        self.user_v3_mode: dict[int, bool] = {}
+        self.v3_sessions: dict[int, dict[str, Any]] = {}
         self.user_output_mode: dict[int, str] = {}
         self.user_pending_name: dict[int, str] = {}
         self.pending_build_json: dict[int, dict[str, Any]] = {}
@@ -258,6 +260,9 @@ class BotState:
 
     def is_mnet_mode(self, chat_id: int) -> bool:
         return self.user_mnet_mode.get(chat_id, False)
+
+    def is_v3_mode(self, chat_id: int) -> bool:
+        return self.user_v3_mode.get(chat_id, False)
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -633,6 +638,171 @@ async def cmd_mnet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     else:
         await update.message.reply_text("✅ Switched back to *Full AI + MinerU* mode.", parse_mode="Markdown")
+
+
+def _v3_session_keyboard(sess: dict[str, Any]) -> InlineKeyboardMarkup:
+    cur_c = int(sess.get("current_chunk") or 1)
+    tot_c = int(sess.get("total_chunks") or 1)
+    rows: list[list[InlineKeyboardButton]] = []
+    if cur_c < tot_c:
+        rows.append([InlineKeyboardButton(f"✅ Done Chunk {cur_c} → Next", callback_data="v3:next")])
+    rows.append([
+        InlineKeyboardButton("🚀 Build Now", callback_data="v3:build"),
+        InlineKeyboardButton("🗑 Cancel v3", callback_data="v3:cancel"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_v3(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg.lower() in ("off", "stop", "0", "ai"):
+        STATE.user_v3_mode[chat_id] = False
+        await update.message.reply_text("✅ v3 (Gemini Check) mode *OFF*.", parse_mode="Markdown")
+        return
+    if arg:
+        STATE.user_pending_name[chat_id] = arg
+        STATE.user_v3_mode[chat_id] = True
+        STATE.user_mnet_mode[chat_id] = False
+        await update.message.reply_text(
+            f"🔍 *v3 (Gemini Check) mode ON* — next PDF as *{arg}*.\n"
+            "Bot runs MinerU → builds draft JSON (0 AI calls) → gives you 6-page PDF+JSON pairs.\n"
+            "Paste Gemini's 3k-char patch boxes back one by one, then tap *🚀 Build Now*!\n"
+            "Use `/v3 off` to switch back.",
+            parse_mode="Markdown",
+        )
+        return
+    new_val = not STATE.is_v3_mode(chat_id)
+    STATE.user_v3_mode[chat_id] = new_val
+    if new_val:
+        STATE.user_mnet_mode[chat_id] = False
+        await update.message.reply_text(
+            "🔍 *v3 (Gemini Check) mode ON*\n"
+            "1. Send your PDF → bot runs MinerU & creates draft Quizzy JSON (0 AI calls).\n"
+            "2. Upload draft PDF + JSON to Gemini chat.\n"
+            "3. Paste Gemini's 3k-char patch boxes back here one by one.\n"
+            "4. Tap *✅ Done Chunk X* between chunks, and *🚀 Build Now* when finished!\n"
+            "Use `/v3 off` to turn off.",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text("✅ v3 (Gemini Check) mode *OFF*.", parse_mode="Markdown")
+
+
+async def handle_v3_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Collect mobile copy-pasted JSON patch boxes (<= 3k chars each) during an active v3 session."""
+    if not _is_authorized(update) or not update.message or not update.message.text:
+        return
+    chat_id = update.effective_chat.id
+    sess = STATE.v3_sessions.get(chat_id)
+    if not sess:
+        return
+    txt = update.message.text.strip()
+    if not ("{" in txt and ("patches" in txt or "op" in txt)):
+        return
+
+    from ai_v2.v3_draft import parse_patch_box
+
+    try:
+        box = parse_patch_box(txt)
+    except Exception as exc:
+        await update.message.reply_text(
+            f"⚠️ Couldn't parse that box as patch JSON:\n`{str(exc)[:250]}`\nPlease re-copy the full code block and send again.",
+            parse_mode="Markdown",
+            reply_markup=_v3_session_keyboard(sess),
+        )
+        return
+
+    new_patches = box.get("patches") or []
+    cur_c = int(sess.get("current_chunk") or 1)
+    tot_c = int(sess.get("total_chunks") or 1)
+    sess["patches"].extend(new_patches)
+    bc = sess.setdefault("boxes_by_chunk", {})
+    bc[cur_c] = bc.get(cur_c, 0) + 1
+    pc = sess.setdefault("patches_by_chunk", {})
+    pc[cur_c] = pc.get(cur_c, 0) + len(new_patches)
+
+    await update.message.reply_text(
+        f"✅ Chunk {cur_c}/{tot_c} · Box {bc[cur_c]} saved "
+        f"(*{len(new_patches)}* patch(es) · *{pc[cur_c]}* in Chunk {cur_c} · *{len(sess['patches'])}* total)\n"
+        "Paste the next box, or use the buttons below:",
+        parse_mode="Markdown",
+        reply_markup=_v3_session_keyboard(sess),
+    )
+
+
+async def handle_v3_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+    chat_id = query.message.chat_id if query.message else 0
+    sess = STATE.v3_sessions.get(chat_id)
+    if not sess:
+        await query.edit_message_text("ℹ️ No active v3 session.")
+        return
+
+    action = query.data.split(":", 1)[1]
+    if action == "cancel":
+        STATE.v3_sessions.pop(chat_id, None)
+        sdir = sess.get("session_dir")
+        if sdir:
+            shutil.rmtree(Path(sdir), ignore_errors=True)
+        await query.edit_message_text("🗑 v3 session cancelled.")
+        return
+
+    if action == "next":
+        cur_c = int(sess.get("current_chunk") or 1)
+        tot_c = int(sess.get("total_chunks") or 1)
+        if cur_c < tot_c:
+            sess["current_chunk"] = cur_c + 1
+        nxt = sess["current_chunk"]
+        await query.edit_message_text(
+            f"✅ Chunk {cur_c} locked (*{sess.get('patches_by_chunk', {}).get(cur_c, 0)}* patches).\n"
+            f"Now upload Chunk *{nxt}/{tot_c}* PDF + JSON to Gemini and paste its boxes here!",
+            parse_mode="Markdown",
+            reply_markup=_v3_session_keyboard(sess),
+        )
+        return
+
+    if action == "build":
+        from ai_v2.pipeline import apply_v3_patches_pipeline
+
+        await query.edit_message_text(
+            f"⏳ Applying *{len(sess['patches'])}* patch(es) and building final HTML + ZIP...",
+            parse_mode="Markdown",
+        )
+        sdir = Path(sess["session_dir"])
+        build_dir = sdir / "build_out"
+        try:
+            res = await asyncio.to_thread(
+                apply_v3_patches_pipeline,
+                Path(sess["draft_path"]),
+                list(sess["patches"]),
+                build_dir,
+                sess.get("chapter"),
+                sess.get("output_mode") or "quizzy",
+                Path(sess["bundle_path"]) if sess.get("bundle_path") else None,
+            )
+            await _send_doc(context.bot, chat_id, Path(res["zip_path"]), f"📦 {res['chapter']} — v3 ZIP bundle")
+            await _send_doc(context.bot, chat_id, Path(res["html_path"]), f"🌐 {res['chapter']} — v3 Standalone HTML")
+            if res.get("compact_summary_html"):
+                await context.bot.send_message(chat_id=chat_id, text=res["compact_summary_html"], parse_mode="HTML")
+            audit = res.get("audit") or {}
+            skipped = audit.get("skipped") or []
+            if skipped:
+                warn_lines = "\n".join(f"• {s}" for s in skipped[:25])
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=f"⚠️ {len(skipped)} patch(es) skipped (please spot-check):\n{warn_lines}",
+                )
+        except Exception as exc:
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ v3 build failed: {str(exc)[:800]}")
+        finally:
+            STATE.v3_sessions.pop(chat_id, None)
+            shutil.rmtree(sdir, ignore_errors=True)
 
 
 def _format_bundle_text(chat_id: int) -> str:
@@ -1200,7 +1370,9 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    if STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
+    if STATE.is_v3_mode(chat_id) or raw_caption.lower() in ("v3", "check"):
+        job_mode = "v3"
+    elif STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
         job_mode = "mnet"
     else:
         job_mode = "ai"
@@ -1212,11 +1384,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(
                 "🔑 No Gemini API key found.\n"
                 "• Set your own key with `/apikey YOUR_GEMINI_KEY`, OR\n"
-                "• Use `/mnet` for MinerU-only (0 Gemini calls)!",
+                "• Use `/v3` or `/mnet` (0 Gemini API calls)!",
                 parse_mode="Markdown",
             )
             return
         key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
+    elif job_mode == "v3":
+        key_tag = "v3-draft"
     elif job_mode == "mnet":
         key_tag = "mineru-only"
     else:
@@ -1430,6 +1604,45 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ MinerU Done: {job.file_name}")
             return
 
+        if res.get("mode") == "v3_draft":
+            # Persist draft JSON and bundle ZIP outside job_dir so they survive cleanup
+            sdir = JOBS_DIR / f"v3_{job.chat_id}_{uuid.uuid4().hex[:6]}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            saved_draft = sdir / Path(res["draft_json_path"]).name
+            shutil.copy2(res["draft_json_path"], saved_draft)
+            saved_bundle: Path | None = None
+            if res.get("bundle_zip_path") and Path(res["bundle_zip_path"]).is_file():
+                saved_bundle = sdir / Path(res["bundle_zip_path"]).name
+                shutil.copy2(res["bundle_zip_path"], saved_bundle)
+            old_sess = STATE.v3_sessions.pop(job.chat_id, None)
+            if old_sess and old_sess.get("session_dir"):
+                shutil.rmtree(Path(old_sess["session_dir"]), ignore_errors=True)
+            sess = {
+                "session_dir": str(sdir),
+                "draft_path": str(saved_draft),
+                "bundle_path": str(saved_bundle) if saved_bundle else None,
+                "chapter": res.get("chapter"),
+                "output_mode": res.get("output_mode") or "quizzy",
+                "total_chunks": int(res.get("total_chunks") or 1),
+                "current_chunk": 1,
+                "patches": [],
+                "boxes_by_chunk": {},
+                "patches_by_chunk": {},
+            }
+            STATE.v3_sessions[job.chat_id] = sess
+
+            for it in res.get("send_items") or []:
+                fp = Path(it["path"])
+                if fp.is_file():
+                    await _send_doc(app.bot, job.chat_id, fp, it["caption"])
+            await app.bot.send_message(
+                chat_id=job.chat_id,
+                text=res["compact_summary"],
+                reply_markup=_v3_session_keyboard(sess),
+            )
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ v3 Draft Ready: {job.file_name}")
+            return
+
         zip_path = Path(res["zip_path"])
         html_path = Path(res["html_path"])
         tag = "⚠️ PARTIAL" if res.get("partial") else ("🧪 TEST" if res.get("mode") == "test_v2" or res.get("output_mode") == "test" else "📦")
@@ -1589,12 +1802,14 @@ def main() -> None:
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("mnet", cmd_mnet))
+    app.add_handler(CommandHandler("v3", cmd_v3))
     app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(CommandHandler("build", cmd_build))
     app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
+    app.add_handler(CallbackQueryHandler(handle_v3_callback, pattern=r"^v3:"))
     app.add_handler(CallbackQueryHandler(handle_test_mode_callback, pattern=r"^tmode:"))
     app.add_handler(CallbackQueryHandler(handle_test_role_callback, pattern=r"^trole:"))
     app.add_handler(CallbackQueryHandler(handle_test_multi_callback, pattern=r"^tmulti:"))
@@ -1615,6 +1830,7 @@ def main() -> None:
         )
     )
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_v3_text_message))
 
     render_url = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip()
     if render_url:

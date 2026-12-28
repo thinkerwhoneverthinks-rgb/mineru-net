@@ -22,7 +22,14 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from ai_v2.extractor import PartialExtractionError, extract_pdf_in_batches
-from ai_v2.prompt_templates import build_ai_chat_prompt, build_partial_progress_payload
+from ai_v2.prompt_templates import build_ai_chat_prompt, build_partial_progress_payload, build_v3_check_prompt
+from ai_v2.v3_draft import (
+    apply_v3_patches,
+    build_draft_payload,
+    collect_topics,
+    draft_to_quizzy_json,
+    parse_mineru_to_draft,
+)
 from ai_v2.router import GeminiRouter
 from ai_v2.sol_ak_parser import (
     merge_ak_and_solutions_into_quizzy,
@@ -1583,3 +1590,325 @@ def build_from_json_pipeline(
         "compact_summary_html": summary_html,
         "compact_summary": f"✅ Built {title} from JSON ({len(all_qs)} Qs)",
     }
+
+
+def run_v3_mineru_draft_pipeline(
+    pdf_path: Path,
+    work_dir: Path,
+    chapter_title: str,
+    on_status: Callable[[str], None] | None = None,
+    output_mode: str = "quizzy",
+    chunk_size: int = 6,
+) -> dict[str, Any]:
+    """v3 (Gemini Check): run MinerU -> Python draft JSON (0 AI calls) ->
+    export 1 bundle ZIP + draft JSON (or 6-page PDF+JSON chunk pairs) with the
+    v3 proofreader prompt already embedded inside."""
+    t0 = time.time()
+    load_dotenv_light(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+    pdf_path = pdf_path.resolve()
+    ocr_root = work_dir / "ocr"
+    export_dir = work_dir / "v3_export"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    emit(f"⏳ [v3 Check] Running MinerU on `{pdf_path.name}`...")
+    ocr_dir = ocr_root / pdf_path.stem
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"MinerU failed with exit code {proc.returncode}")
+
+    emit("🧠 [v3 Check] Converting MinerU output to draft Quizzy JSON (0 AI calls)...")
+    raw_cl, raw_md = _load_mineru_data(ocr_dir)
+    ak_map = parse_answer_key_from_mineru(ocr_dir) if ocr_dir.is_dir() else {}
+    draft_qs = parse_mineru_to_draft(raw_cl, chapter_title=chapter_title, ak_map=ak_map)
+    all_topics = collect_topics(draft_qs)
+
+    slug = slugify(chapter_title)
+    bundle_zip_p = export_dir / f"{slug}_mineru_bundle.zip"
+    has_bundle = _build_mineru_bundle_zip(ocr_dir, bundle_zip_p, slug)
+
+    # Save full draft JSON (no prompt wrapper needed, also kept for patching)
+    full_draft_p = export_dir / f"{slug}_v3_draft_full.json"
+    full_draft_payload = build_draft_payload(
+        chapter_title=chapter_title,
+        qs=draft_qs,
+        ak_map=ak_map,
+        instructions="",
+        output_mode=output_mode,
+    )
+    full_draft_p.write_text(json.dumps(full_draft_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    send_items: list[dict[str, str]] = []
+    if has_bundle:
+        send_items.append(
+            {
+                "path": str(bundle_zip_p),
+                "caption": f"🗄️ Bundle ZIP (keep for /build): {bundle_zip_p.name}",
+            }
+        )
+
+    total_pages = 0
+    try:
+        with fitz.open(pdf_path) as _doc:
+            total_pages = len(_doc)
+    except Exception:
+        total_pages = 0
+
+    total_chunks = 1
+    if total_pages > chunk_size:
+        chunks_dir = export_dir / "chunks"
+        chunks_dir.mkdir(parents=True, exist_ok=True)
+        groups = [list(range(1, total_pages + 1))[i : i + chunk_size] for i in range(0, total_pages, chunk_size)]
+        total_chunks = len(groups)
+        with fitz.open(pdf_path) as src_doc:
+            for idx, pages in enumerate(groups, start=1):
+                label = _format_page_range_label(pages)
+                pdf_out = chunks_dir / f"v3_chunk_{idx}_of_{total_chunks}_{slug}.pdf"
+                json_out = chunks_dir / f"v3_chunk_{idx}_of_{total_chunks}_{slug}.json"
+
+                chunk_doc = fitz.open()
+                try:
+                    for p1 in pages:
+                        p0 = p1 - 1
+                        if 0 <= p0 < len(src_doc):
+                            chunk_doc.insert_pdf(src_doc, from_page=p0, to_page=p0)
+                    chunk_doc.save(str(pdf_out), deflate=True)
+                finally:
+                    chunk_doc.close()
+
+                page_set = set(pages)
+                chunk_qs = [q for q in draft_qs if int(q.get("page") or 0) in page_set]
+                chunk_topics = collect_topics(chunk_qs) or all_topics
+                chunk_info = {
+                    "chunk_index": idx,
+                    "total_chunks": total_chunks,
+                    "page_range": label,
+                    "total_pages": total_pages,
+                }
+                prompt_txt = build_v3_check_prompt(
+                    chapter_title=chapter_title,
+                    output_mode=output_mode,
+                    chunk_info=chunk_info,
+                    topic_count=len(chunk_topics),
+                    topics=chunk_topics,
+                )
+                chunk_ak = {k: v for k, v in ak_map.items() if any(int(q.get("n") or 0) == k for q in chunk_qs)}
+                payload = build_draft_payload(
+                    chapter_title=chapter_title,
+                    qs=chunk_qs,
+                    ak_map=chunk_ak or ak_map,
+                    instructions=prompt_txt,
+                    output_mode=output_mode,
+                    chunk_info=chunk_info,
+                )
+                json_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                send_items.append(
+                    {"path": str(pdf_out), "caption": f"📤 v3 Chunk {idx}/{total_chunks} (pages {label}) — PDF"}
+                )
+                send_items.append(
+                    {
+                        "path": str(json_out),
+                        "caption": f"📤 v3 Chunk {idx}/{total_chunks} (pages {label}) — Draft JSON ({len(chunk_qs)} Qs)",
+                    }
+                )
+        summary_msg = (
+            f"🔍 v3 Draft Ready: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
+            f"Parsed {len(draft_qs)} draft Qs · {len(all_topics)} topic(s) · {len(ak_map)} AK entries · {total_pages} pages.\n"
+            f"Split into {total_chunks} chunk(s) of up to {chunk_size} pages.\n\n"
+            "1. Upload Chunk 1 PDF + JSON to Gemini chat.\n"
+            "2. Paste Gemini's 3k-char patch boxes back here one by one.\n"
+            "3. Tap ✅ Done Chunk 1, then repeat for Chunk 2...\n"
+            "4. When all chunks are pasted, tap 🚀 Build Now!"
+        )
+    else:
+        prompt_txt = build_v3_check_prompt(
+            chapter_title=chapter_title,
+            output_mode=output_mode,
+            topic_count=len(all_topics),
+            topics=all_topics,
+        )
+        draft_out_p = export_dir / f"{slug}_v3_draft.json"
+        payload = build_draft_payload(
+            chapter_title=chapter_title,
+            qs=draft_qs,
+            ak_map=ak_map,
+            instructions=prompt_txt,
+            output_mode=output_mode,
+        )
+        draft_out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        send_items.append(
+            {
+                "path": str(draft_out_p),
+                "caption": f"📤 Upload to Gemini (with your PDF): {draft_out_p.name} ({len(draft_qs)} Qs)",
+            }
+        )
+        summary_msg = (
+            f"🔍 v3 Draft Ready: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
+            f"Parsed {len(draft_qs)} draft Qs · {len(all_topics)} topic(s) · {len(ak_map)} AK entries.\n\n"
+            f"1. Upload your PDF + `{draft_out_p.name}` to Gemini chat.\n"
+            "2. Paste Gemini's 3k-char patch boxes back here one by one.\n"
+            "3. Tap 🚀 Build Now when all boxes are pasted!"
+        )
+
+    elapsed_s = time.time() - t0
+    return {
+        "ok": True,
+        "mode": "v3_draft",
+        "output_mode": output_mode,
+        "chapter": chapter_title,
+        "slug": slug,
+        "total_pages": total_pages,
+        "total_chunks": total_chunks,
+        "question_count": len(draft_qs),
+        "topic_count": len(all_topics),
+        "topics": all_topics,
+        "draft_json_path": str(full_draft_p),
+        "bundle_zip_path": str(bundle_zip_p) if has_bundle else None,
+        "elapsed_seconds": round(elapsed_s, 1),
+        "elapsed_text": _format_elapsed(elapsed_s),
+        "send_items": send_items,
+        "compact_summary": summary_msg,
+    }
+
+
+def apply_v3_patches_pipeline(
+    draft_json_path: Path,
+    patches: list[dict[str, Any]],
+    work_dir: Path,
+    chapter_title: str | None = None,
+    output_mode: str = "quizzy",
+    images_zip_path: Path | None = None,
+) -> dict[str, Any]:
+    """Apply all collected v3 patches to the draft JSON and build final HTML + ZIP + audit table."""
+    t0 = time.time()
+    out_dir = work_dir / "quizzy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    extracted_imgs = 0
+    if images_zip_path is not None and images_zip_path.is_file():
+        imgs_dest = out_dir / "images"
+        imgs_dest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(images_zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                fname = Path(info.filename).name
+                if not fname or Path(fname).suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"):
+                    continue
+                (imgs_dest / fname).write_bytes(zf.read(info.filename))
+                extracted_imgs += 1
+
+    raw_draft = json.loads(draft_json_path.read_text(encoding="utf-8", errors="ignore"))
+    title = (chapter_title or raw_draft.get("chapter") or draft_json_path.stem).strip()
+    draft_qs = list(raw_draft.get("qs") or [])
+    ak_map = {int(k): int(v) for k, v in (raw_draft.get("ak") or {}).items() if str(k).isdigit() and v in (0, 1, 2, 3)}
+
+    updated_qs, updated_ak, audit = apply_v3_patches(draft_qs, patches, ak_map=ak_map)
+    quizzy_json = draft_to_quizzy_json(updated_qs, updated_ak, title)
+
+    slug = slugify(title)
+    out_json_p = out_dir / f"{slug}.json"
+    out_html_p = out_dir / f"{slug}.html"
+    if (output_mode or "").lower() == "test":
+        final_obj = quizzy_json_to_custom_test_data(quizzy_json, test_name=title)
+        out_json_p.write_text(json.dumps(final_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_custom_test_html(final_obj, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    else:
+        out_json_p.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_question_cafe_html(quizzy_json, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    zip_path = _build_zip(out_dir, slug)
+
+    all_qs = [
+        q
+        for ch in quizzy_json.get("chapters") or []
+        for t in ch.get("topics") or []
+        for q in t.get("questions") or []
+    ]
+    qnums = [int(q.get("originalNumber") or 0) for q in all_qs if int(q.get("originalNumber") or 0) > 0]
+    missing_q = sorted(set(range(1, max(qnums) + 1)) - set(qnums)) if qnums else []
+    missing_ak = [int(q.get("originalNumber") or 0) for q in all_qs if q.get("correct") not in (0, 1, 2, 3)]
+    topic_count = len(audit.get("topics") or [])
+    checks, st_t, opt_t = _run_local_quality_checks(
+        quizzy_json,
+        out_dir,
+        {
+            "options_match": "OK",
+            "images_right_place": "OK",
+            "required_media_present": "OK",
+            "no_misplaced_images": "OK",
+            "tables_ok": "OK",
+            "opt_table_last": "OK",
+        },
+    )
+    svg_qs = sorted(
+        {
+            int(q.get("originalNumber") or 0)
+            for q in all_qs
+            if any(str(x or "").startswith("data:image/svg+xml") for x in ([q.get("image_url")] + list(q.get("images") or []) + list(q.get("optionImages") or [])))
+        }
+    )
+    crop_qs = sorted(
+        {
+            int(q.get("originalNumber") or 0)
+            for q in all_qs
+            if any(str(x or "").strip() and not str(x or "").startswith("data:image/svg+xml") for x in ([q.get("image_url")] + list(q.get("images") or []) + list(q.get("optionImages") or [])))
+        }
+    )
+    usage_line = (
+        f"v3 Check: {audit['applied_count']} patch(es) applied, {audit['skipped_count']} skipped"
+        + (f" | {extracted_imgs} image(s) embedded" if extracted_imgs else "")
+    )
+    summary_html = _build_rich_table_html(
+        chapter_title=title,
+        elapsed_text=_format_elapsed(time.time() - t0),
+        total_q=len(all_qs),
+        missing_qs=missing_q,
+        missing_ak=missing_ak,
+        topic_count=topic_count,
+        svg_qnums=svg_qs,
+        crop_qnums=crop_qs,
+        table_qnums=st_t,
+        opt_table_qnums=opt_t,
+        checks=checks,
+        usage_line=usage_line,
+    )
+    return {
+        "ok": True,
+        "mode": "v3_build",
+        "output_mode": output_mode,
+        "chapter": title,
+        "slug": slug,
+        "html_path": str(out_html_p),
+        "json_path": str(out_json_p),
+        "zip_path": str(zip_path),
+        "audit": audit,
+        "compact_summary_html": summary_html,
+        "compact_summary": f"✅ Built {title} via v3 ({len(all_qs)} Qs · {topic_count} topics · {audit['applied_count']} patches)",
+    }
+
