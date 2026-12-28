@@ -244,6 +244,8 @@ class BotState:
         self.user_mnet_mode: dict[int, bool] = {}
         self.user_v3_mode: dict[int, bool] = {}
         self.v3_sessions: dict[int, dict[str, Any]] = {}
+        self.user_allen_mode: dict[int, str | None] = {}
+        self.allen_sessions: dict[int, dict[str, Any]] = {}
         self.user_output_mode: dict[int, str] = {}
         self.user_pending_name: dict[int, str] = {}
         self.pending_build_json: dict[int, dict[str, Any]] = {}
@@ -263,6 +265,9 @@ class BotState:
 
     def is_v3_mode(self, chat_id: int) -> bool:
         return self.user_v3_mode.get(chat_id, False)
+
+    def get_allen_mode(self, chat_id: int) -> str | None:
+        return self.user_allen_mode.get(chat_id)
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -385,7 +390,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id if update.effective_user else None
     cur_crop = STATE.get_cropper(chat_id)
     cur_out = "Custom Test (/test)" if STATE.get_output_mode(chat_id) == "test" else "Quizzy Chapter"
-    if STATE.is_v3_mode(chat_id):
+    if STATE.get_allen_mode(chat_id):
+        cur_mnet = f"Allen Crop+MinerU (/allen · {STATE.get_allen_mode(chat_id)})"
+    elif STATE.is_v3_mode(chat_id):
         cur_mnet = "v3 Gemini Check (/v3)"
     elif STATE.is_mnet_mode(chat_id):
         cur_mnet = "MinerU Only (/mnet)"
@@ -409,7 +416,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• Pipeline: *{cur_mnet}* · Output: *{cur_out}*\n"
         f"• Allen cropper: *{cropper_label(cur_crop)}*\n\n"
         "Send any *PDF* (or a *JSON* from AI chat to build HTML with 0 AI calls).\n"
-        "Commands: `/apikey` `/models` `/quota` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
+        "Commands: `/apikey` `/models` `/quota` `/allen` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
         parse_mode="Markdown",
     )
 
@@ -419,6 +426,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "📖 *Minerunet Bot — Complete Help Guide*\n\n"
+        "*Allen Mode: `/allen` (Zero-Gemini · 1 Q/page · Zero Mixing)*\n"
+        "• `/allen` — pick *Old Allen* or *New Allen* (0 Gemini calls). Optional: `/allen off`.\n"
+        "• Crops every question onto its own page (max 100 Qs/PDF) → MinerU single-batch → double AK check.\n"
+        "• Any AK mismatch sends a *red-highlighted AK image* with 1-tap `(a)/(b)/(c)/(d)` buttons.\n"
+        "• Use *🔧 Fix Questions* (flagged first!) to multi-select Qs → *1 combined PDF* → Auto API or Manual 3k boxes.\n\n"
         "*0. v3 Mode: `/v3` (Gemini Check — Fast & Accurate)*\n"
         "• `/v3` — toggle v3 mode (0 Gemini API calls). Optional: `/v3 Chapter Name` or `/v3 off`.\n"
         "• Bot runs MinerU → converts to draft Quizzy JSON → sends 1 bundle ZIP + 6-page PDF/JSON pairs.\n"
@@ -702,18 +714,42 @@ async def cmd_v3(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def handle_v3_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Collect mobile copy-pasted JSON patch boxes (<= 3k chars each) during an active v3 session."""
+    """Collect mobile copy-pasted JSON patch boxes (<= 3k chars each) during an active v3 or /allen fixer session."""
     if not _is_authorized(update) or not update.message or not update.message.text:
         return
     chat_id = update.effective_chat.id
     sess = STATE.v3_sessions.get(chat_id)
-    if not sess:
+    allen_sess = None if sess else STATE.allen_sessions.get(chat_id)
+    if not sess and not allen_sess:
         return
     txt = update.message.text.strip()
     if not ("{" in txt and ("patches" in txt or "op" in txt)):
         return
 
     from ai_v2.v3_draft import parse_patch_box
+
+    if allen_sess is not None:
+        try:
+            box = parse_patch_box(txt)
+        except Exception as exc:
+            await update.message.reply_text(
+                f"⚠️ Couldn't parse that patch box:\n`{str(exc)[:250]}`",
+                parse_mode="Markdown",
+            )
+            return
+        new_patches = box.get("patches") or []
+        allen_sess["patches"].extend(new_patches)
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Rebuild HTML", callback_data="allen:rebuild")],
+            [InlineKeyboardButton("🔧 Fix More Qs", callback_data="allen:grid:0")],
+        ])
+        await update.message.reply_text(
+            f"✅ Added *{len(new_patches)}* fix patch(es) (*{len(allen_sess['patches'])}* total queued).\n"
+            "Paste the next box or tap *🔄 Rebuild HTML*!",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
 
     try:
         box = parse_patch_box(txt)
@@ -813,6 +849,350 @@ async def handle_v3_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         finally:
             STATE.v3_sessions.pop(chat_id, None)
             shutil.rmtree(sdir, ignore_errors=True)
+
+
+def _allen_mode_keyboard(cur: str | None) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"{'✅ ' if cur == 'old_allen' else ''}Old Allen", callback_data="allen:mode:old_allen"),
+            InlineKeyboardButton(f"{'✅ ' if cur == 'new_allen' else ''}New Allen", callback_data="allen:mode:new_allen"),
+        ],
+        [InlineKeyboardButton(f"{'✅ ' if not cur else ''}Off", callback_data="allen:mode:off")],
+    ])
+
+
+async def cmd_allen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip().lower() if context.args else ""
+    if arg in ("off", "stop", "0"):
+        STATE.user_allen_mode[chat_id] = None
+        await update.message.reply_text("✅ `/allen` mode *OFF*.", parse_mode="Markdown")
+        return
+    if "old" in arg:
+        STATE.user_allen_mode[chat_id] = "old_allen"
+        STATE.user_v3_mode[chat_id] = False
+        STATE.user_mnet_mode[chat_id] = False
+        await update.message.reply_text(
+            "✂️ */allen ON (Old Allen)* — Zero Gemini calls.\nSend your Allen PDF!",
+            parse_mode="Markdown",
+        )
+        return
+    if "new" in arg:
+        STATE.user_allen_mode[chat_id] = "new_allen"
+        STATE.user_v3_mode[chat_id] = False
+        STATE.user_mnet_mode[chat_id] = False
+        await update.message.reply_text(
+            "✂️ */allen ON (New Allen)* — Zero Gemini calls.\nSend your Allen PDF!",
+            parse_mode="Markdown",
+        )
+        return
+    cur = STATE.get_allen_mode(chat_id)
+    await update.message.reply_text(
+        "✂️ */allen Mode — Zero-Gemini (1 Q/page · Max 100 Qs/PDF)*\n"
+        "Crops every question onto its own page → MinerU single-batch → double AK check with red highlight box → multi-select 1-PDF Fixer.\n\n"
+        f"Current: *{cur or 'Off'}*",
+        parse_mode="Markdown",
+        reply_markup=_allen_mode_keyboard(cur),
+    )
+
+
+def _allen_fixer_keyboard(sess: dict[str, Any], page: int = 0) -> InlineKeyboardMarkup:
+    all_qs: list[int] = list(sess.get("all_qnums") or [])
+    flagged: list[int] = list(sess.get("flagged_qs") or [])
+    selected: set[int] = set(sess.get("selected_qs") or [])
+    rows: list[list[InlineKeyboardButton]] = []
+
+    # Show flagged questions FIRST on top row(s)
+    if flagged:
+        f_btns: list[InlineKeyboardButton] = []
+        for qn in flagged[:15]:
+            lbl = f"{'✅' if qn in selected else '⚠️'} Q{qn}"
+            f_btns.append(InlineKeyboardButton(lbl, callback_data=f"allen:tog:{qn}:{page}"))
+        for i in range(0, len(f_btns), 5):
+            rows.append(f_btns[i : i + 5])
+
+    page_size = 25
+    total_pages = max(1, (len(all_qs) + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    slice_qs = all_qs[page * page_size : (page + 1) * page_size]
+    q_btns = [
+        InlineKeyboardButton(
+            f"{'✅ ' if qn in selected else ''}Q{qn}",
+            callback_data=f"allen:tog:{qn}:{page}",
+        )
+        for qn in slice_qs
+    ]
+    for i in range(0, len(q_btns), 5):
+        rows.append(q_btns[i : i + 5])
+
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(InlineKeyboardButton("◀️ Prev", callback_data=f"allen:grid:{page - 1}"))
+        nav.append(InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data=f"allen:grid:{page}"))
+        if page + 1 < total_pages:
+            nav.append(InlineKeyboardButton("Next ▶️", callback_data=f"allen:grid:{page + 1}"))
+        rows.append(nav)
+
+    sel_cnt = len(selected)
+    rows.append([
+        InlineKeyboardButton(f"🤖 Auto-Fix ({sel_cnt}) API", callback_data="allen:fixapi"),
+        InlineKeyboardButton(f"📋 Manual ({sel_cnt}) 1 PDF", callback_data="allen:fixman"),
+    ])
+    rows.append([
+        InlineKeyboardButton("🔄 Rebuild HTML", callback_data="allen:rebuild"),
+        InlineKeyboardButton("🗑 Clear Sel", callback_data=f"allen:clr:{page}"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+def _ak_lbl(val: int | None) -> str:
+    return ["(a)", "(b)", "(c)", "(d)"][val] if val in (0, 1, 2, 3) else "missing"
+
+
+async def _send_next_ak_mismatch(bot: Any, chat_id: int, sess: dict[str, Any]) -> None:
+    mismatches: list[dict[str, Any]] = sess.get("ak_mismatches") or []
+    idx = int(sess.get("ak_idx") or 0)
+    if idx >= len(mismatches):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔧 Fix Any Question", callback_data="allen:grid:0")],
+            [InlineKeyboardButton("🔄 Rebuild HTML", callback_data="allen:rebuild")],
+        ])
+        await bot.send_message(
+            chat_id=chat_id,
+            text="✅ All Answer Key mismatches reviewed!\nTap *🔄 Rebuild HTML* to apply fixes, or open *🔧 Fix Any Question*.",
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+        return
+
+    item = mismatches[idx]
+    qn = int(item["q"])
+    c_txt = _ak_lbl(item.get("cropper_ak"))
+    m_txt = _ak_lbl(item.get("mineru_ak"))
+    caption = (
+        f"⚠️ AK Mismatch — Q{qn} ({idx + 1}/{len(mismatches)})\n"
+        f"• Cropper: {c_txt}   • MinerU: {m_txt}\n"
+        "Tap the correct option:"
+    )
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("(a)", callback_data=f"allen:ak:{qn}:0"),
+            InlineKeyboardButton("(b)", callback_data=f"allen:ak:{qn}:1"),
+            InlineKeyboardButton("(c)", callback_data=f"allen:ak:{qn}:2"),
+            InlineKeyboardButton("(d)", callback_data=f"allen:ak:{qn}:3"),
+        ],
+        [InlineKeyboardButton("Skip", callback_data=f"allen:ak:{qn}:-1")],
+    ])
+    from ai_v2.allen_mode import render_ak_highlight_image
+
+    hl_path = Path(sess["session_dir"]) / f"ak_hl_q{qn}.png"
+    rendered = await asyncio.to_thread(
+        render_ak_highlight_image,
+        Path(sess["orig_pdf_path"]) if sess.get("orig_pdf_path") else None,
+        list(sess.get("ak_images") or []),
+        qn,
+        hl_path,
+    )
+    if rendered and rendered.is_file():
+        with rendered.open("rb") as f:
+            await bot.send_photo(chat_id=chat_id, photo=f, caption=caption, reply_markup=kb)
+    else:
+        await bot.send_message(chat_id=chat_id, text=caption, reply_markup=kb)
+
+
+async def handle_allen_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+    chat_id = query.message.chat_id if query.message else 0
+    parts = query.data.split(":")
+    sub = parts[1] if len(parts) > 1 else ""
+
+    if sub == "mode":
+        choice = parts[2] if len(parts) > 2 else "off"
+        if choice == "off":
+            STATE.user_allen_mode[chat_id] = None
+            await query.edit_message_text("✅ `/allen` mode *OFF*.", parse_mode="Markdown")
+        else:
+            STATE.user_allen_mode[chat_id] = choice
+            STATE.user_v3_mode[chat_id] = False
+            STATE.user_mnet_mode[chat_id] = False
+            label = "Old Allen" if choice == "old_allen" else "New Allen"
+            await query.edit_message_text(
+                f"✂️ */allen ON ({label})* — Zero Gemini calls.\nSend your Allen PDF!",
+                parse_mode="Markdown",
+            )
+        return
+
+    sess = STATE.allen_sessions.get(chat_id)
+    if not sess:
+        await query.edit_message_text("ℹ️ No active `/allen` session.", parse_mode="Markdown")
+        return
+
+    if sub == "ak":
+        qn = int(parts[2])
+        ans = int(parts[3])
+        if ans in (0, 1, 2, 3):
+            sess["patches"].append({"q": qn, "op": "set_correct", "value": ans})
+        sess["ak_idx"] = int(sess.get("ak_idx") or 0) + 1
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await _send_next_ak_mismatch(context.bot, chat_id, sess)
+        return
+
+    if sub == "grid":
+        page = int(parts[2]) if len(parts) > 2 else 0
+        sel_cnt = len(sess.get("selected_qs") or [])
+        await query.message.reply_text(
+            f"🔧 *Fix Questions* — tap Q#s to select (*{sel_cnt}* selected).\n"
+            "⚠️ Flagged questions are shown first on top.",
+            parse_mode="Markdown",
+            reply_markup=_allen_fixer_keyboard(sess, page=page),
+        )
+        return
+
+    if sub == "tog":
+        qn = int(parts[2])
+        page = int(parts[3]) if len(parts) > 3 else 0
+        sel = set(sess.get("selected_qs") or [])
+        if qn in sel:
+            sel.remove(qn)
+        else:
+            sel.add(qn)
+        sess["selected_qs"] = sorted(sel)
+        await query.edit_message_reply_markup(reply_markup=_allen_fixer_keyboard(sess, page=page))
+        return
+
+    if sub == "clr":
+        page = int(parts[2]) if len(parts) > 2 else 0
+        sess["selected_qs"] = []
+        await query.edit_message_reply_markup(reply_markup=_allen_fixer_keyboard(sess, page=page))
+        return
+
+    if sub in ("fixman", "fixapi"):
+        selected = sorted(set(int(x) for x in (sess.get("selected_qs") or [])))
+        if not selected:
+            await context.bot.send_message(chat_id=chat_id, text="⚠️ Tap at least 1 question number first!")
+            return
+        from ai_v2.allen_mode import build_allen_fixer_prompt, build_fixer_pdf
+
+        sdir = Path(sess["session_dir"])
+        draft_data = json.loads(Path(sess["draft_path"]).read_text(encoding="utf-8"))
+        draft_qs = list(draft_data.get("qs") or [])
+        crops_map_raw = json.loads(Path(sess["crops_map_path"]).read_text(encoding="utf-8"))
+        crops_map = {int(k): v for k, v in crops_map_raw.items() if str(k).isdigit()}
+        fixer_pdf = sdir / f"fixer_{uuid.uuid4().hex[:6]}.pdf"
+        await asyncio.to_thread(build_fixer_pdf, crops_map, selected, fixer_pdf)
+        prompt_txt = build_allen_fixer_prompt(selected, draft_qs, sess.get("chapter") or "Chapter")
+
+        if sub == "fixapi":
+            uid = update.effective_user.id if update.effective_user else None
+            user_keys, _enc, _q, sel_models, _pin = await _load_pin_state(context.bot, chat_id)
+            allow_env = _is_owner(uid)
+            if user_keys or (allow_env and _env_gemini_keys()):
+                try:
+                    from ai_v2.router import GeminiRouter
+
+                    keys = user_keys if user_keys else _env_gemini_keys()
+                    router = GeminiRouter(api_keys=keys, selected_models=sel_models or None)
+                    sel_img_paths = [
+                        Path(crops_map[qn]) for qn in selected if qn in crops_map and Path(crops_map[qn]).is_file()
+                    ]
+                    raw_resp = await asyncio.to_thread(
+                        router.generate_json,
+                        prompt_txt,
+                        sel_img_paths,
+                        "fast",
+                        "allen_fixer",
+                    )
+                    new_patches = raw_resp.get("patches") or [] if isinstance(raw_resp, dict) else []
+                    sess["patches"].extend(new_patches)
+                    sess["selected_qs"] = []
+                    kb = InlineKeyboardMarkup([
+                        [InlineKeyboardButton("🔄 Rebuild HTML", callback_data="allen:rebuild")],
+                        [InlineKeyboardButton("🔧 Fix More Qs", callback_data="allen:grid:0")],
+                    ])
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=f"🤖 Auto-Fix succeeded! Applied *{len(new_patches)}* patch(es) for Q{selected}.",
+                        parse_mode="Markdown",
+                        reply_markup=kb,
+                    )
+                    return
+                except Exception as exc:
+                    await context.bot.send_message(
+                        chat_id=chat_id,
+                        text=f"⚠️ API failed to resolve (`{str(exc)[:220]}`). Fix manually using the PDF + prompt below:",
+                        parse_mode="Markdown",
+                    )
+            else:
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text="⚠️ No Gemini API key set — sending PDF + prompt for manual fix:",
+                )
+
+        # Manual path (also used on API failure fallback!)
+        await _send_doc(
+            context.bot,
+            chat_id,
+            fixer_pdf,
+            f"📤 Fixer PDF ({len(selected)} Qs: {', '.join(f'Q{q}' for q in selected[:12])}) — upload to Gemini!",
+        )
+        # Send prompt (split safely if > 3800 chars)
+        for i in range(0, len(prompt_txt), 3800):
+            await context.bot.send_message(chat_id=chat_id, text=prompt_txt[i : i + 3800])
+        sess["selected_qs"] = []
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Paste Gemini's 3k-char patch JSON box(es) back here, then tap *🔄 Rebuild HTML*!",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Rebuild HTML", callback_data="allen:rebuild")]]),
+        )
+        return
+
+    if sub == "rebuild":
+        from ai_v2.pipeline import apply_v3_patches_pipeline
+
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"⏳ Rebuilding HTML with *{len(sess['patches'])}* queued fix(es)...",
+            parse_mode="Markdown",
+        )
+        sdir = Path(sess["session_dir"])
+        build_dir = sdir / f"rebuild_{uuid.uuid4().hex[:5]}"
+        try:
+            res = await asyncio.to_thread(
+                apply_v3_patches_pipeline,
+                Path(sess["draft_path"]),
+                list(sess["patches"]),
+                build_dir,
+                sess.get("chapter"),
+                sess.get("output_mode") or "quizzy",
+                Path(sess["bundle_path"]) if sess.get("bundle_path") else None,
+            )
+            await _send_doc(context.bot, chat_id, Path(res["zip_path"]), f"📦 {res['chapter']} — Updated ZIP")
+            await _send_doc(context.bot, chat_id, Path(res["html_path"]), f"🌐 {res['chapter']} — Updated HTML")
+            if res.get("compact_summary_html"):
+                await context.bot.send_message(chat_id=chat_id, text=res["compact_summary_html"], parse_mode="HTML")
+            audit = res.get("audit") or {}
+            skipped = audit.get("skipped") or []
+            if skipped:
+                warn_lines = "\n".join(f"• {s}" for s in skipped[:25])
+                await context.bot.send_message(chat_id=chat_id, text=f"⚠️ {len(skipped)} patch(es) skipped:\n{warn_lines}")
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Want to fix any other question?",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔧 Fix More Qs", callback_data="allen:grid:0")]]),
+            )
+        except Exception as exc:
+            await context.bot.send_message(chat_id=chat_id, text=f"❌ Rebuild failed: {str(exc)[:800]}")
+        return
 
 
 def _format_bundle_text(chat_id: int) -> str:
@@ -1380,7 +1760,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
         return
 
-    if STATE.is_v3_mode(chat_id) or raw_caption.lower() in ("v3", "check"):
+    allen_crop = STATE.get_allen_mode(chat_id)
+    if allen_crop:
+        job_mode = "allen"
+    elif STATE.is_v3_mode(chat_id) or raw_caption.lower() in ("v3", "check"):
         job_mode = "v3"
     elif STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
         job_mode = "mnet"
@@ -1394,11 +1777,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(
                 "🔑 No Gemini API key found.\n"
                 "• Set your own key with `/apikey YOUR_GEMINI_KEY`, OR\n"
-                "• Use `/v3` or `/mnet` (0 Gemini API calls)!",
+                "• Use `/allen`, `/v3`, or `/mnet` (0 Gemini API calls)!",
                 parse_mode="Markdown",
             )
             return
         key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
+    elif job_mode == "allen":
+        key_tag = f"allen:{allen_crop}"
     elif job_mode == "v3":
         key_tag = "v3-draft"
     elif job_mode == "mnet":
@@ -1421,7 +1806,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         file_name=fname,
         status_message_id=status_msg.message_id,
         chapter_override=custom_name,
-        cropper=chosen_cropper,
+        cropper=allen_crop if job_mode == "allen" else chosen_cropper,
         mode=job_mode,
         output_mode=out_mode,
     )
@@ -1653,6 +2038,79 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ v3 Draft Ready: {job.file_name}")
             return
 
+        if res.get("mode") == "allen_mode":
+            sdir = JOBS_DIR / f"allen_{job.chat_id}_{uuid.uuid4().hex[:6]}"
+            sdir.mkdir(parents=True, exist_ok=True)
+            saved_draft = sdir / Path(res["draft_json_path"]).name
+            shutil.copy2(res["draft_json_path"], saved_draft)
+            saved_crops_map = sdir / Path(res["crops_map_path"]).name
+            shutil.copy2(res["crops_map_path"], saved_crops_map)
+            saved_orig = sdir / Path(res["orig_pdf_path"]).name
+            shutil.copy2(res["orig_pdf_path"], saved_orig)
+            saved_bundle: Path | None = None
+            if res.get("bundle_zip_path") and Path(res["bundle_zip_path"]).is_file():
+                saved_bundle = sdir / Path(res["bundle_zip_path"]).name
+                shutil.copy2(res["bundle_zip_path"], saved_bundle)
+            # Copy per-Q crop images into sdir/q_crops so Fixer PDFs survive job_dir cleanup
+            q_crops_dir = sdir / "q_crops"
+            q_crops_dir.mkdir(parents=True, exist_ok=True)
+            cm_raw = json.loads(saved_crops_map.read_text(encoding="utf-8"))
+            cm_persisted: dict[str, str] = {}
+            for k, v in cm_raw.items():
+                vp = Path(v)
+                if vp.is_file():
+                    dst = q_crops_dir / f"q{k}{vp.suffix}"
+                    shutil.copy2(vp, dst)
+                    cm_persisted[k] = str(dst)
+            saved_crops_map.write_text(json.dumps(cm_persisted, ensure_ascii=False, indent=2), encoding="utf-8")
+            # Copy AK images into sdir/ak_imgs
+            ak_dir = sdir / "ak_imgs"
+            ak_dir.mkdir(parents=True, exist_ok=True)
+            saved_ak_imgs: list[str] = []
+            for p_str in res.get("ak_images") or []:
+                ap = Path(p_str)
+                if ap.is_file():
+                    dst = ak_dir / ap.name
+                    shutil.copy2(ap, dst)
+                    saved_ak_imgs.append(str(dst))
+
+            old_a = STATE.allen_sessions.pop(job.chat_id, None)
+            if old_a and old_a.get("session_dir"):
+                shutil.rmtree(Path(old_a["session_dir"]), ignore_errors=True)
+            a_sess = {
+                "session_dir": str(sdir),
+                "draft_path": str(saved_draft),
+                "crops_map_path": str(saved_crops_map),
+                "orig_pdf_path": str(saved_orig),
+                "bundle_path": str(saved_bundle) if saved_bundle else None,
+                "ak_images": saved_ak_imgs,
+                "chapter": res.get("chapter"),
+                "output_mode": res.get("output_mode") or "quizzy",
+                "all_qnums": list(res.get("all_qnums") or []),
+                "flagged_qs": list(res.get("flagged_qs") or []),
+                "ak_mismatches": list(res.get("ak_mismatches") or []),
+                "ak_idx": 0,
+                "selected_qs": [],
+                "patches": [],
+            }
+            STATE.allen_sessions[job.chat_id] = a_sess
+
+            await _send_doc(app.bot, job.chat_id, Path(res["zip_path"]), f"📦 {res['chapter']} — /allen ZIP")
+            await _send_doc(app.bot, job.chat_id, Path(res["html_path"]), f"🌐 {res['chapter']} — /allen HTML")
+            if res.get("compact_summary_html"):
+                await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary_html"], parse_mode="HTML")
+            if a_sess["ak_mismatches"]:
+                await _send_next_ak_mismatch(app.bot, job.chat_id, a_sess)
+            else:
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔧 Fix Any Question", callback_data="allen:grid:0")]])
+                await app.bot.send_message(
+                    chat_id=job.chat_id,
+                    text="✅ All Answer Keys matched! Need to fix any question/table?",
+                    reply_markup=kb,
+                )
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ /allen Done: {job.file_name}")
+            return
+
         zip_path = Path(res["zip_path"])
         html_path = Path(res["html_path"])
         tag = "⚠️ PARTIAL" if res.get("partial") else ("🧪 TEST" if res.get("mode") == "test_v2" or res.get("output_mode") == "test" else "📦")
@@ -1749,6 +2207,7 @@ async def _post_init(app: Application) -> None:
             BotCommand("models", "Select Gemini models (saved in pin)"),
             BotCommand("quota", "View/reset today's pinned Gemini quota"),
             BotCommand("mnet", "MinerU-only export + AI chat prompt"),
+            BotCommand("allen", "Zero-Gemini Allen crop (1 Q/page) + Fixer"),
             BotCommand("v3", "v3 Gemini Check: draft JSON + 3k patch boxes"),
             BotCommand("test", "Toggle Custom Test HTML mode"),
             BotCommand("build", "Build HTML/ZIP from uploaded JSON"),
@@ -1813,6 +2272,7 @@ def main() -> None:
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("mnet", cmd_mnet))
+    app.add_handler(CommandHandler("allen", cmd_allen))
     app.add_handler(CommandHandler("v3", cmd_v3))
     app.add_handler(CommandHandler("test", cmd_test))
     app.add_handler(CommandHandler("build", cmd_build))
@@ -1820,6 +2280,7 @@ def main() -> None:
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
+    app.add_handler(CallbackQueryHandler(handle_allen_callback, pattern=r"^allen:"))
     app.add_handler(CallbackQueryHandler(handle_v3_callback, pattern=r"^v3:"))
     app.add_handler(CallbackQueryHandler(handle_test_mode_callback, pattern=r"^tmode:"))
     app.add_handler(CallbackQueryHandler(handle_test_role_callback, pattern=r"^trole:"))

@@ -1912,3 +1912,243 @@ def apply_v3_patches_pipeline(
         "compact_summary": f"✅ Built {title} via v3 ({len(all_qs)} Qs · {topic_count} topics · {audit['applied_count']} patches)",
     }
 
+
+def run_allen_mode_pipeline(
+    pdf_path: Path,
+    work_dir: Path,
+    chapter_title: str,
+    cropper_key: str = "old_allen",
+    on_status: Callable[[str], None] | None = None,
+    output_mode: str = "quizzy",
+    max_per_pdf: int = 100,
+) -> dict[str, Any]:
+    """Zero-Gemini `/allen` mode:
+    1. Run Old/New Allen cropper -> per-Q crops + spatial AK + AK images.
+    2. Build 1-question-per-page batch PDFs (max 100 Qs / 100 pages per PDF, 18pt margin).
+    3. Send each batch PDF to MinerU as a single batch (zero column mixing!).
+    4. Cross-check Cropper AK vs MinerU AK, flag suspicious Qs, and save session data
+       for red-box AK mismatch fixing + multi-select 1-PDF Fixer."""
+    t0 = time.time()
+    load_dotenv_light(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+    from ai_v2.allen_mode import (
+        assemble_questions_from_mineru_batches,
+        build_ak_only_pdf,
+        build_one_q_per_page_pdfs,
+        run_allen_cropper,
+    )
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    pdf_path = pdf_path.resolve()
+    if cropper_key not in ("old_allen", "new_allen"):
+        cropper_key = "old_allen"
+    slug = slugify(chapter_title)
+
+    emit(f"✂️ [/allen] Cropping `{pdf_path.name}` with {cropper_key}...")
+    crop_dir = work_dir / "allen_crops"
+    crop_data = run_allen_cropper(pdf_path, cropper_key, crop_dir, fallback_topic=chapter_title)
+    questions_meta = crop_data["questions"]
+    cropper_ak = crop_data["cropper_ak"]
+    ak_images = crop_data["ak_images"]
+
+    emit(f"📄 [/allen] Packing {len(questions_meta)} Qs into 1-Q-per-page PDFs (max {max_per_pdf}/PDF)...")
+    batches_dir = work_dir / "allen_batches"
+    batches = build_one_q_per_page_pdfs(
+        questions_meta,
+        batches_dir,
+        slug=slug,
+        max_per_pdf=max_per_pdf,
+        margin_pt=18.0,
+    )
+
+    # Run MinerU once per batch PDF (NOT 1-page chunks!)
+    ocr_root = work_dir / "allen_ocr"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    batches_with_cl: list[tuple[list[int], Any]] = []
+    combined_images_dir = work_dir / "allen_images"
+    combined_images_dir.mkdir(parents=True, exist_ok=True)
+
+    for b in batches:
+        bp = Path(b["pdf_path"])
+        emit(
+            f"⏳ [/allen] Running MinerU batch {b['batch_index']}/{b['total_batches']} "
+            f"({len(b['page_to_q'])} Qs in 1 PDF)..."
+        )
+        cmd = [
+            sys.executable,
+            str(ROOT_DIR / "parse_mineru.py"),
+            str(bp),
+            "--model-version",
+            "vlm",
+            "--ocr",
+            "true",
+            "--output-dir",
+            str(ocr_root),
+            "--optimize-dpi",
+            "0",
+            "--per-file",
+        ]
+        proc = subprocess.run(cmd, cwd=str(ROOT_DIR), check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"MinerU failed on batch {b['batch_index']} (exit {proc.returncode})")
+        b_ocr_dir = ocr_root / bp.stem
+        raw_cl, _raw_md = _load_mineru_data(b_ocr_dir)
+        batches_with_cl.append((b["page_to_q"], raw_cl))
+        imgs_sub = b_ocr_dir / "images"
+        if imgs_sub.is_dir():
+            for img_f in sorted(imgs_sub.iterdir()):
+                if img_f.is_file():
+                    shutil.copy2(img_f, combined_images_dir / img_f.name)
+
+    # Double Answer Key check via MinerU on cropped AK image(s)
+    mineru_ak: dict[int, int] = {}
+    ak_pdf = build_ak_only_pdf(ak_images, batches_dir / f"{slug}_ak_only.pdf")
+    if ak_pdf is not None and ak_pdf.is_file():
+        emit("🔑 [/allen] Cross-checking Answer Key with MinerU...")
+        ak_ocr_root = work_dir / "allen_ak_ocr"
+        ak_ocr_root.mkdir(parents=True, exist_ok=True)
+        ak_cmd = [
+            sys.executable,
+            str(ROOT_DIR / "parse_mineru.py"),
+            str(ak_pdf),
+            "--model-version",
+            "vlm",
+            "--ocr",
+            "true",
+            "--output-dir",
+            str(ak_ocr_root),
+            "--optimize-dpi",
+            "0",
+            "--per-file",
+        ]
+        proc_ak = subprocess.run(ak_cmd, cwd=str(ROOT_DIR), check=False)
+        if proc_ak.returncode == 0:
+            mineru_ak = parse_answer_key_from_mineru(ak_ocr_root / ak_pdf.stem)
+
+    draft_qs, resolved_ak, ak_mismatches, flagged_qs = assemble_questions_from_mineru_batches(
+        questions_meta=questions_meta,
+        batches_with_cl=batches_with_cl,
+        cropper_ak=cropper_ak,
+        mineru_ak=mineru_ak,
+        chapter_title=chapter_title,
+    )
+
+    # Build images bundle ZIP for rebuilding later
+    bundle_zip_p = work_dir / f"{slug}_allen_images.zip"
+    img_files = [p for p in sorted(combined_images_dir.iterdir()) if p.is_file()]
+    has_bundle = False
+    if img_files:
+        with zipfile.ZipFile(bundle_zip_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for img_f in img_files:
+                zf.write(img_f, arcname=f"images/{img_f.name}")
+        has_bundle = True
+
+    # Build initial draft JSON + HTML + ZIP immediately (0 Gemini calls!)
+    out_dir = work_dir / "quizzy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if img_files:
+        out_imgs = out_dir / "images"
+        out_imgs.mkdir(parents=True, exist_ok=True)
+        for img_f in img_files:
+            shutil.copy2(img_f, out_imgs / img_f.name)
+
+    draft_payload = build_draft_payload(
+        chapter_title=chapter_title,
+        qs=[{k: v for k, v in q.items() if k != "crop_path"} for q in draft_qs],
+        ak_map=resolved_ak,
+        instructions="",
+        output_mode=output_mode,
+    )
+    draft_json_p = work_dir / f"{slug}_allen_draft.json"
+    draft_json_p.write_text(json.dumps(draft_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Persist crop map so the Fixer can assemble 1 combined PDF of any selected Qs
+    crops_map_p = work_dir / f"{slug}_allen_crops_map.json"
+    crops_map = {str(q["n"]): q["crop_path"] for q in draft_qs if q.get("crop_path")}
+    crops_map_p.write_text(json.dumps(crops_map, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    quizzy_json = draft_to_quizzy_json(draft_qs, resolved_ak, chapter_title)
+    out_json_p = out_dir / f"{slug}.json"
+    out_html_p = out_dir / f"{slug}.html"
+    if (output_mode or "").lower() == "test":
+        final_obj = quizzy_json_to_custom_test_data(quizzy_json, test_name=chapter_title)
+        out_json_p.write_text(json.dumps(final_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_custom_test_html(final_obj, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    else:
+        out_json_p.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_question_cafe_html(quizzy_json, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    zip_path = _build_zip(out_dir, slug)
+
+    topics = collect_topics(draft_qs)
+    all_qnums = [int(q["n"]) for q in draft_qs]
+    missing_q = sorted(set(range(1, max(all_qnums) + 1)) - set(all_qnums)) if all_qnums else []
+    missing_ak = [int(q["n"]) for q in draft_qs if q["n"] not in resolved_ak]
+    checks, st_t, opt_t = _run_local_quality_checks(
+        quizzy_json,
+        out_dir,
+        {
+            "options_match": "OK" if not flagged_qs else f"{len(flagged_qs)} flagged",
+            "images_right_place": "OK (1-Q/page)",
+            "required_media_present": "OK",
+            "no_misplaced_images": "OK (1-Q/page)",
+            "tables_ok": "OK",
+            "opt_table_last": "OK",
+        },
+    )
+    crop_qnums = sorted(
+        int(q["n"]) for q in draft_qs if q.get("image_url") or q.get("images")
+    )
+    summary_html = _build_rich_table_html(
+        chapter_title=chapter_title,
+        elapsed_text=_format_elapsed(time.time() - t0),
+        total_q=len(draft_qs),
+        missing_qs=missing_q,
+        missing_ak=missing_ak,
+        topic_count=len(topics),
+        svg_qnums=[],
+        crop_qnums=crop_qnums,
+        table_qnums=st_t,
+        opt_table_qnums=opt_t,
+        checks=checks,
+        usage_line=(
+            f"/allen ({cropper_key}, 0 Gemini calls) · {len(batches)} MinerU batch(es) · "
+            f"AK mismatches: {len(ak_mismatches)} · Flagged Qs: {len(flagged_qs)}"
+        ),
+    )
+    elapsed_s = time.time() - t0
+    return {
+        "ok": True,
+        "mode": "allen_mode",
+        "output_mode": output_mode,
+        "cropper": cropper_key,
+        "chapter": chapter_title,
+        "slug": slug,
+        "question_count": len(draft_qs),
+        "all_qnums": all_qnums,
+        "flagged_qs": flagged_qs,
+        "ak_mismatches": ak_mismatches,
+        "ak_images": ak_images,
+        "orig_pdf_path": str(pdf_path),
+        "crops_map_path": str(crops_map_p),
+        "draft_json_path": str(draft_json_p),
+        "bundle_zip_path": str(bundle_zip_p) if has_bundle else None,
+        "html_path": str(out_html_p),
+        "json_path": str(out_json_p),
+        "zip_path": str(zip_path),
+        "elapsed_seconds": round(elapsed_s, 1),
+        "elapsed_text": _format_elapsed(elapsed_s),
+        "compact_summary_html": summary_html,
+        "compact_summary": (
+            f"✅ /allen Done: {chapter_title} ({len(draft_qs)} Qs · {len(topics)} topics · "
+            f"{len(ak_mismatches)} AK mismatch(es) · {len(flagged_qs)} flagged)"
+        ),
+    }
+
+
