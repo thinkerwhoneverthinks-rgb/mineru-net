@@ -956,7 +956,6 @@ def process_pdf(pdf_path, out_root, prefix=""):
         print(f"Page {page_idx+1}/{len(doc)} done. topic={current_topic} section={current_section}", flush=True)
         if LOW_RAM_MODE:
             img_np = None
-            ink_cache.clear()
             gc.collect()
             try:
                 fitz.TOOLS.store_shrink(100)
