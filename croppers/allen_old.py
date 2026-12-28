@@ -6,12 +6,15 @@ import os
 import sys
 import shutil
 import zipfile
+import gc
+import io
 import json
 from collections import defaultdict
 from PIL import Image
 
-# Increased to 250 DPI for sharper text
-ZOOM = 250 / 72.0
+# Configurable DPI (default 250 for CLI; /allen passes 160 for Render Free 512MB safety)
+ZOOM = int(os.environ.get("ALLEN_CROP_DPI", "250")) / 72.0
+LOW_RAM_MODE = os.environ.get("ALLEN_LOW_RAM", "0").strip() == "1"
 
 GENERIC_HEADER_WORDS = {
     "NEET : PHYSICS", "NEET : CHEMISTRY", "NEET : BIOLOGY",
@@ -194,24 +197,72 @@ def crop_tight(img_np, x0, y0, x1, y1, pad_px=14, min_ink=0):
     return Image.fromarray(final)
 
 
+def _pack_img(img):
+    if img is None or not LOW_RAM_MODE or isinstance(img, (bytes, bytearray)):
+        return img
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="WEBP", quality=85, method=1)
+    return buf.getvalue()
+
+
+def _unpack_img(val):
+    if val is None:
+        return None
+    if isinstance(val, (bytes, bytearray)):
+        with Image.open(io.BytesIO(val)) as im:
+            return im.convert("RGB")
+    return val
+
+
+class _PackedImageList(list):
+    def append(self, item):
+        super().append(_pack_img(item))
+
+
 class Question:
     def __init__(self, topic, section, subtopic, num):
         self.topic = topic
         self.section = section
         self.subtopic = subtopic
         self.num = num
-        self.image = None
-        self.passage_image = None
+        self._image = None
+        self._passage_image = None
         self.rects = []
-        self.continuations = []
+        self.continuations = _PackedImageList()
+
+    @property
+    def image(self):
+        return _unpack_img(self._image)
+
+    @image.setter
+    def image(self, val):
+        self._image = _pack_img(val)
+
+    @property
+    def passage_image(self):
+        return _unpack_img(self._passage_image)
+
+    @passage_image.setter
+    def passage_image(self, val):
+        self._passage_image = _pack_img(val)
+
+    def clear_images(self):
+        self._image = None
+        self._passage_image = None
+        self.continuations.clear()
 
     def combined_image(self):
         parts = []
-        if self.passage_image is not None:
-            parts.append(self.passage_image)
-        if self.image is not None:
-            parts.append(self.image)
-        parts.extend(self.continuations)
+        p_img = self.passage_image
+        if p_img is not None:
+            parts.append(p_img)
+        m_img = self.image
+        if m_img is not None:
+            parts.append(m_img)
+        for c in self.continuations:
+            uc = _unpack_img(c)
+            if uc is not None:
+                parts.append(uc)
         if not parts:
             return None
         if len(parts) == 1:
@@ -983,7 +1034,15 @@ def process_pdf(pdf_path, out_root, prefix=""):
                         last_question = q
                         prev_bottom = next_top
 
-        print(f"Page {page_idx+1}/{len(doc)} done. topic={current_topic} section={current_section}")
+        print(f"Page {page_idx+1}/{len(doc)} done. topic={current_topic} section={current_section}", flush=True)
+        if LOW_RAM_MODE:
+            img_np = None
+            ink_cache.clear()
+            gc.collect()
+            try:
+                fitz.TOOLS.store_shrink(100)
+            except Exception:
+                pass
 
     audit(doc, data)
     write_output(data, out_root, prefix)
@@ -1057,8 +1116,10 @@ def write_output(data, out_root, prefix=""):
                         continue
                     # Kept RGB conversion here to retain the colored lines in diagrams
                     img = img.convert("RGB")
-                    # Lossy format with quality=85 added to reduce file size
-                    img.save(os.path.join(q_dir, f"q{q.num}.webp"), "WEBP", lossless=False, quality=85, method=6)
+                    wp_method = 1 if LOW_RAM_MODE else 6
+                    img.save(os.path.join(q_dir, f"q{q.num}.webp"), "WEBP", lossless=False, quality=85, method=wp_method)
+                    if LOW_RAM_MODE:
+                        q.clear_images()
 
             if content["answerkeys"]:
                 ak_dir = os.path.join(section_dir, "Answer Key")
@@ -1067,8 +1128,8 @@ def write_output(data, out_root, prefix=""):
                 for i, ak in enumerate(content["answerkeys"], 1):
                     suffix = "" if len(content["answerkeys"]) == 1 else f"_{i}"
                     ak_img = ak["image"].convert("RGB")
-                    # Lossy format with quality=85 added to reduce file size
-                    ak_img.save(os.path.join(ak_dir, f"answer_key{suffix}.webp"), "WEBP", lossless=False, quality=85, method=6)
+                    wp_method = 1 if LOW_RAM_MODE else 6
+                    ak_img.save(os.path.join(ak_dir, f"answer_key{suffix}.webp"), "WEBP", lossless=False, quality=85, method=wp_method)
                     # Also save PNG format matching Circular_Motion.zip
                     ak_img.save(os.path.join(ak_dir, f"answer_key{suffix}.png"), "PNG")
                     parsed = {}
@@ -1095,6 +1156,10 @@ def write_output(data, out_root, prefix=""):
                     print(f"  -> Saved merged answer_key.json: {merged_path} ({len(sorted_answers)} entries)")
                 else:
                     print(f"  !! Warning: no answers parsed for {SECTION_FOLDER.get(section, section)} — answer_key.json NOT created")
+
+    if os.environ.get("ALLEN_SKIP_ZIP", "0").strip() == "1":
+        print(f"\nDone (zip skipped). Output folder: {out_root}", flush=True)
+        return
 
     zip_dir = os.path.dirname(os.path.abspath(out_root))
     print(f"\nDone. Output folder: {out_root}")

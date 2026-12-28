@@ -57,6 +57,7 @@ def main() -> int:
     parser.add_argument("--images-zip", default=None, help="Optional MinerU images zip to embed in /build mode.")
     parser.add_argument("--ak-pdf", default=None, help="Optional separate Answer Key PDF for multi-PDF tests.")
     parser.add_argument("--sol-pdf", default=None, help="Optional separate Solutions PDF for multi-PDF tests.")
+    parser.add_argument("--crop-dpi", type=int, default=200, help="Crop DPI for /allen mode (default: 200).")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -92,6 +93,7 @@ def main() -> int:
                 cropper_key=args.cropper if args.cropper in ("old_allen", "new_allen") else "old_allen",
                 on_status=lambda m: _emit_status(status_p, m),
                 output_mode=args.output_mode,
+                crop_dpi=args.crop_dpi,
             )
         elif args.mode == "build":
             res = build_from_json_pipeline(

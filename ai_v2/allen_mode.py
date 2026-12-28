@@ -100,18 +100,68 @@ def index_allen_crop_outputs(crop_out_dir: Path, fallback_topic: str = "General"
     }
 
 
-def run_allen_cropper(pdf_path: Path, cropper_key: str, crop_out_dir: Path, fallback_topic: str) -> dict[str, Any]:
-    """Run bundled allen_old.py or allen_new.py on pdf_path and index all outputs."""
+def run_allen_cropper(
+    pdf_path: Path,
+    cropper_key: str,
+    crop_out_dir: Path,
+    fallback_topic: str,
+    on_status: Any = None,
+    crop_dpi: int = 200,
+) -> dict[str, Any]:
+    """Run bundled allen_old.py or allen_new.py in low-RAM mode and stream live progress."""
+    import os
+
     script = CROPPER_SCRIPTS.get(cropper_key)
     if not script or not script.is_file():
         raise RuntimeError(f"Unknown Allen cropper: {cropper_key}")
     if crop_out_dir.exists():
         shutil.rmtree(crop_out_dir, ignore_errors=True)
     crop_out_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["ALLEN_LOW_RAM"] = "1"
+    env["ALLEN_CROP_DPI"] = str(max(100, min(300, int(crop_dpi or 200))))
+    env["ALLEN_SKIP_ZIP"] = "1"
+    env["PYTHONUNBUFFERED"] = "1"
+
     cmd = [sys.executable, str(script), str(pdf_path.resolve()), str(crop_out_dir), ""]
-    proc = subprocess.run(cmd, cwd=str(ROOT_DIR), check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Allen cropper ({cropper_key}) exited with code {proc.returncode}")
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(ROOT_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    tail: list[str] = []
+    if proc.stdout is not None:
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            print(line, flush=True)
+            tail.append(line)
+            if len(tail) > 15:
+                tail.pop(0)
+            if on_status and (
+                line.startswith("Page ")
+                or "audit:" in line.lower()
+                or "answer key" in line.lower()
+                or "Done" in line
+            ):
+                try:
+                    on_status(f"✂️ [/allen] {line[:180]}")
+                except Exception:
+                    pass
+    rc = proc.wait()
+    if rc != 0:
+        err_ctx = "\n".join(tail[-6:])
+        raise RuntimeError(f"Allen cropper ({cropper_key}) exited with code {rc}\n{err_ctx}")
+    if on_status:
+        try:
+            on_status("📦 [/allen] Indexing cropped questions & answer keys...")
+        except Exception:
+            pass
     data = index_allen_crop_outputs(crop_out_dir, fallback_topic=fallback_topic)
     if not data["questions"]:
         raise RuntimeError(f"Allen cropper ({cropper_key}) found 0 questions in {pdf_path.name}.")
@@ -124,14 +174,19 @@ def build_one_q_per_page_pdfs(
     slug: str,
     max_per_pdf: int = 100,
     margin_pt: float = 18.0,
+    on_status: Any = None,
 ) -> list[dict[str, Any]]:
     """Build 1-question-per-page batch PDFs (max `max_per_pdf` Qs per PDF) with `margin_pt` margin on all sides.
     Returns list of batch metadata dicts: {batch_index, pdf_path, page_to_q: list[int]}."""
+    import gc
+    import io
     import fitz  # PyMuPDF
 
     out_dir.mkdir(parents=True, exist_ok=True)
     batches: list[dict[str, Any]] = []
     groups = [questions[i : i + max_per_pdf] for i in range(0, len(questions), max_per_pdf)]
+    total_q = len(questions)
+    done_q = 0
 
     for b_idx, group in enumerate(groups, start=1):
         pdf_path = out_dir / f"{slug}_allen_batch_{b_idx}_of_{len(groups)}.pdf"
@@ -144,25 +199,28 @@ def build_one_q_per_page_pdfs(
                     continue
                 with Image.open(cp) as im:
                     w_px, h_px = im.size
-                # Convert pixel crop dimensions to comfortable PDF points (max width ~540pt)
-                scale = min(1.0, 540.0 / max(w_px, 1))
-                w_pt = max(120.0, w_px * scale)
-                h_pt = max(60.0, h_px * scale)
-                page_w = w_pt + 2.0 * margin_pt
-                page_h = h_pt + 2.0 * margin_pt
-                page = doc.new_page(width=page_w, height=page_h)
-                rect = fitz.Rect(margin_pt, margin_pt, margin_pt + w_pt, margin_pt + h_pt)
-                # Convert webp to PNG bytes in memory so PyMuPDF inserts reliably
-                import io
-
-                buf = io.BytesIO()
-                with Image.open(cp) as im:
-                    im.convert("RGB").save(buf, format="PNG")
+                    scale = min(1.0, 540.0 / max(w_px, 1))
+                    w_pt = max(120.0, w_px * scale)
+                    h_pt = max(60.0, h_px * scale)
+                    page_w = w_pt + 2.0 * margin_pt
+                    page_h = h_pt + 2.0 * margin_pt
+                    page = doc.new_page(width=page_w, height=page_h)
+                    rect = fitz.Rect(margin_pt, margin_pt, margin_pt + w_pt, margin_pt + h_pt)
+                    buf = io.BytesIO()
+                    im.convert("RGB").save(buf, format="JPEG", quality=90)
                 page.insert_image(rect, stream=buf.getvalue())
+                buf.close()
                 page_to_q.append(int(item["n"]))
-            doc.save(str(pdf_path), deflate=True)
+                done_q += 1
+                if on_status and (done_q % 25 == 0 or done_q == total_q):
+                    try:
+                        on_status(f"📄 [/allen] Packing batch {b_idx}/{len(groups)} ({done_q}/{total_q} Qs)...")
+                    except Exception:
+                        pass
+            doc.save(str(pdf_path), deflate=True, garbage=2)
         finally:
             doc.close()
+            gc.collect()
         batches.append(
             {
                 "batch_index": b_idx,

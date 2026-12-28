@@ -1921,6 +1921,7 @@ def run_allen_mode_pipeline(
     on_status: Callable[[str], None] | None = None,
     output_mode: str = "quizzy",
     max_per_pdf: int = 100,
+    crop_dpi: int = 200,
 ) -> dict[str, Any]:
     """Zero-Gemini `/allen` mode:
     1. Run Old/New Allen cropper -> per-Q crops + spatial AK + AK images.
@@ -1951,9 +1952,16 @@ def run_allen_mode_pipeline(
         cropper_key = "old_allen"
     slug = slugify(chapter_title)
 
-    emit(f"✂️ [/allen] Cropping `{pdf_path.name}` with {cropper_key}...")
+    emit(f"✂️ [/allen] Cropping `{pdf_path.name}` with {cropper_key} (low-RAM {crop_dpi} DPI)...")
     crop_dir = work_dir / "allen_crops"
-    crop_data = run_allen_cropper(pdf_path, cropper_key, crop_dir, fallback_topic=chapter_title)
+    crop_data = run_allen_cropper(
+        pdf_path,
+        cropper_key,
+        crop_dir,
+        fallback_topic=chapter_title,
+        on_status=emit,
+        crop_dpi=crop_dpi,
+    )
     questions_meta = crop_data["questions"]
     cropper_ak = crop_data["cropper_ak"]
     ak_images = crop_data["ak_images"]
@@ -1966,6 +1974,7 @@ def run_allen_mode_pipeline(
         slug=slug,
         max_per_pdf=max_per_pdf,
         margin_pt=18.0,
+        on_status=emit,
     )
 
     # Run MinerU once per batch PDF (NOT 1-page chunks!)

@@ -245,6 +245,7 @@ class BotState:
         self.user_v3_mode: dict[int, bool] = {}
         self.v3_sessions: dict[int, dict[str, Any]] = {}
         self.user_allen_mode: dict[int, str | None] = {}
+        self.user_allen_dpi: dict[int, int] = {}
         self.allen_sessions: dict[int, dict[str, Any]] = {}
         self.user_output_mode: dict[int, str] = {}
         self.user_pending_name: dict[int, str] = {}
@@ -268,6 +269,9 @@ class BotState:
 
     def get_allen_mode(self, chat_id: int) -> str | None:
         return self.user_allen_mode.get(chat_id)
+
+    def get_allen_dpi(self, chat_id: int) -> int:
+        return int(self.user_allen_dpi.get(chat_id, 200))
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -851,11 +855,15 @@ async def handle_v3_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
             shutil.rmtree(sdir, ignore_errors=True)
 
 
-def _allen_mode_keyboard(cur: str | None) -> InlineKeyboardMarkup:
+def _allen_mode_keyboard(cur: str | None, dpi: int = 200) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(f"{'✅ ' if cur == 'old_allen' else ''}Old Allen", callback_data="allen:mode:old_allen"),
             InlineKeyboardButton(f"{'✅ ' if cur == 'new_allen' else ''}New Allen", callback_data="allen:mode:new_allen"),
+        ],
+        [
+            InlineKeyboardButton(f"{'✅ ' if dpi == d else ''}{d} DPI", callback_data=f"allen:dpi:{d}")
+            for d in (150, 180, 200, 250)
         ],
         [InlineKeyboardButton(f"{'✅ ' if not cur else ''}Off", callback_data="allen:mode:off")],
     ])
@@ -866,6 +874,15 @@ async def cmd_allen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     chat_id = update.effective_chat.id
     arg = " ".join(context.args).strip().lower() if context.args else ""
+    if arg.startswith("dpi"):
+        m_dpi = re.search(r"(\d{3})", arg)
+        if m_dpi:
+            val = max(100, min(300, int(m_dpi.group(1))))
+            STATE.user_allen_dpi[chat_id] = val
+            await update.message.reply_text(f"✅ `/allen` crop DPI set to *{val}*.", parse_mode="Markdown")
+        else:
+            await update.message.reply_text(f"Current DPI: *{STATE.get_allen_dpi(chat_id)}*. Use `/allen dpi 180` (100–300).", parse_mode="Markdown")
+        return
     if arg in ("off", "stop", "0"):
         STATE.user_allen_mode[chat_id] = None
         await update.message.reply_text("✅ `/allen` mode *OFF*.", parse_mode="Markdown")
@@ -875,7 +892,7 @@ async def cmd_allen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         STATE.user_v3_mode[chat_id] = False
         STATE.user_mnet_mode[chat_id] = False
         await update.message.reply_text(
-            "✂️ */allen ON (Old Allen)* — Zero Gemini calls.\nSend your Allen PDF!",
+            f"✂️ */allen ON (Old Allen · {STATE.get_allen_dpi(chat_id)} DPI)* — Zero Gemini calls.\nSend your Allen PDF!",
             parse_mode="Markdown",
         )
         return
@@ -884,17 +901,19 @@ async def cmd_allen(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         STATE.user_v3_mode[chat_id] = False
         STATE.user_mnet_mode[chat_id] = False
         await update.message.reply_text(
-            "✂️ */allen ON (New Allen)* — Zero Gemini calls.\nSend your Allen PDF!",
+            f"✂️ */allen ON (New Allen · {STATE.get_allen_dpi(chat_id)} DPI)* — Zero Gemini calls.\nSend your Allen PDF!",
             parse_mode="Markdown",
         )
         return
     cur = STATE.get_allen_mode(chat_id)
+    dpi = STATE.get_allen_dpi(chat_id)
     await update.message.reply_text(
         "✂️ */allen Mode — Zero-Gemini (1 Q/page · Max 100 Qs/PDF)*\n"
         "Crops every question onto its own page → MinerU single-batch → double AK check with red highlight box → multi-select 1-PDF Fixer.\n\n"
-        f"Current: *{cur or 'Off'}*",
+        f"Current: *{cur or 'Off'}* · DPI: *{dpi}*\n"
+        "Tip: Use `150–180` for 300+ Q PDFs, `200–250` for smaller PDFs.",
         parse_mode="Markdown",
-        reply_markup=_allen_mode_keyboard(cur),
+        reply_markup=_allen_mode_keyboard(cur, dpi),
     )
 
 
@@ -1023,9 +1042,22 @@ async def handle_allen_callback(update: Update, context: ContextTypes.DEFAULT_TY
             STATE.user_mnet_mode[chat_id] = False
             label = "Old Allen" if choice == "old_allen" else "New Allen"
             await query.edit_message_text(
-                f"✂️ */allen ON ({label})* — Zero Gemini calls.\nSend your Allen PDF!",
+                f"✂️ */allen ON ({label} · {STATE.get_allen_dpi(chat_id)} DPI)* — Zero Gemini calls.\nSend your Allen PDF!",
                 parse_mode="Markdown",
             )
+        return
+
+    if sub == "dpi":
+        val = max(100, min(300, int(parts[2])))
+        STATE.user_allen_dpi[chat_id] = val
+        cur = STATE.get_allen_mode(chat_id)
+        await query.edit_message_text(
+            "✂️ */allen Mode — Zero-Gemini (1 Q/page · Max 100 Qs/PDF)*\n"
+            f"Current: *{cur or 'Off'}* · DPI: *{val}*\n"
+            "Tip: Use `150–180` for 300+ Q PDFs, `200–250` for smaller PDFs.",
+            parse_mode="Markdown",
+            reply_markup=_allen_mode_keyboard(cur, val),
+        )
         return
 
     sess = STATE.allen_sessions.get(chat_id)
@@ -1888,6 +1920,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             "--output-mode",
             job.output_mode,
         ]
+        if job.mode == "allen":
+            cmd.extend(["--crop-dpi", str(STATE.get_allen_dpi(job.chat_id))])
         if job.images_zip_file_id:
             zip_in_path = job_dir / (job.images_zip_name or "images.zip")
             await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading images zip {zip_in_path.name}...", _cancel_markup(job.job_id))
