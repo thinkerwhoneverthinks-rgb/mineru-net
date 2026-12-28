@@ -706,6 +706,16 @@ def run_ai_v2_pipeline(
             "Packaging partial progress + AI chat resume prompt..."
         )
         p_slug = slugify(chapter_title)
+        resume_prompt = build_ai_chat_prompt(
+            chapter_title=chapter_title,
+            output_mode=output_mode,
+            partial_info={
+                "last_page_done": partial_last_page,
+                "total_pages": total_q_pages,
+                "remaining_pages": partial_remaining,
+                "questions_done": len(ordered_qs),
+            },
+        )
         partial_json_p = out_dir / f"{p_slug}_partial_progress.json"
         partial_payload = build_partial_progress_payload(
             chapter_title=chapter_title,
@@ -716,24 +726,10 @@ def run_ai_v2_pipeline(
             remaining_pages=partial_remaining,
             output_mode=output_mode,
             error_reason=partial_error,
+            instructions=resume_prompt,
         )
         partial_json_p.write_text(json.dumps(partial_payload, ensure_ascii=False, indent=2), encoding="utf-8")
         partial_files.append(str(partial_json_p))
-        prompt_p = out_dir / f"{p_slug}_RESUME_PROMPT.txt"
-        prompt_p.write_text(
-            build_ai_chat_prompt(
-                chapter_title=chapter_title,
-                output_mode=output_mode,
-                partial_info={
-                    "last_page_done": partial_last_page,
-                    "total_pages": total_q_pages,
-                    "remaining_pages": partial_remaining,
-                    "questions_done": len(ordered_qs),
-                },
-            ),
-            encoding="utf-8",
-        )
-        partial_files.append(str(prompt_p))
         if ocr_dir is not None:
             for cl in sorted(ocr_dir.glob("*_content_list.json"))[:1]:
                 partial_files.append(str(cl))
@@ -1090,21 +1086,31 @@ def run_mineru_only_pipeline(
     slug = slugify(chapter_title)
     files_to_send: list[str] = []
 
+    ai_prompt = build_ai_chat_prompt(chapter_title=chapter_title, output_mode=output_mode)
     cl_files = sorted(ocr_dir.glob("*_content_list.json"))
-    if cl_files:
-        dst_cl = export_dir / f"{slug}_mineru.json"
-        shutil.copy2(cl_files[0], dst_cl)
-        files_to_send.append(str(dst_cl))
-
     md_files = sorted(ocr_dir.glob("*.md"))
+
+    dst_cl = export_dir / f"{slug}_mineru.json"
+    wrapped_mineru: dict[str, Any] = {
+        "instructions": ai_prompt,
+        "chapter": chapter_title,
+        "output_mode": output_mode,
+    }
+    if cl_files:
+        try:
+            raw_cl = json.loads(cl_files[0].read_text(encoding="utf-8"))
+        except Exception:
+            raw_cl = cl_files[0].read_text(encoding="utf-8", errors="ignore")
+        wrapped_mineru["mineru_content_list"] = raw_cl
+    elif md_files:
+        wrapped_mineru["mineru_markdown"] = md_files[0].read_text(encoding="utf-8", errors="ignore")
+    dst_cl.write_text(json.dumps(wrapped_mineru, ensure_ascii=False, indent=2), encoding="utf-8")
+    files_to_send.append(str(dst_cl))
+
     if md_files:
         dst_md = export_dir / f"{slug}_mineru.md"
         shutil.copy2(md_files[0], dst_md)
         files_to_send.append(str(dst_md))
-
-    prompt_p = export_dir / f"{slug}_AI_CHAT_PROMPT.txt"
-    prompt_p.write_text(build_ai_chat_prompt(chapter_title=chapter_title, output_mode=output_mode), encoding="utf-8")
-    files_to_send.append(str(prompt_p))
 
     imgs_dir = ocr_dir / "images"
     if imgs_dir.is_dir():
@@ -1128,7 +1134,8 @@ def run_mineru_only_pipeline(
         "files_to_send": files_to_send,
         "compact_summary": (
             f"📦 MinerU Complete: {chapter_title} ({_format_elapsed(elapsed_s)})\n"
-            "Upload your PDF + MinerU file + AI_CHAT_PROMPT.txt to Gemini chat.\n"
+            f"Upload just 2 files to Gemini chat: your PDF + {slug}_mineru.json "
+            "(the full prompt is already inside the JSON!).\n"
             "Then send the final JSON back here with /build (or just upload the .json file)!"
         ),
     }

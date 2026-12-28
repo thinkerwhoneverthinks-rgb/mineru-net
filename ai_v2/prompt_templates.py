@@ -11,8 +11,9 @@ def build_ai_chat_prompt(
     output_mode: str = "quizzy",
     partial_info: dict[str, Any] | None = None,
 ) -> str:
-    """Generate a self-contained prompt file the user can upload to Gemini/AI chat
-    alongside the PDF and MinerU `.json` / `.md` file."""
+    """Generate a self-contained prompt embedded inside the exported JSON file
+    (`instructions` field) so the user only uploads 2 files to AI chat:
+    the original PDF and the `.json` file."""
     is_test = (output_mode or "").lower() == "test"
 
     resume_block = ""
@@ -23,9 +24,9 @@ def build_ai_chat_prompt(
         done_qs = partial_info.get("questions_done", 0)
         resume_block = f"""
 === RESUME FROM PARTIAL PROGRESS ===
-The attached `partial_progress.json` already extracted {done_qs} question(s) up to PDF page {done_p} of {tot_p}.
+This JSON already extracted {done_qs} question(s) in `qs` (and answer key in `ak`) up to PDF page {done_p} of {tot_p}.
 Remaining page(s) to extract: {rem or 'check from page ' + str(done_p + 1) + ' onwards'}
-1. KEEP all already-extracted questions from `partial_progress.json` (fix any obvious errors if seen on the PDF).
+1. KEEP all already-extracted questions from `qs` (fix any obvious errors if seen on the PDF).
 2. Extract ALL remaining questions and the complete Answer Key from the remaining PDF page(s).
 3. Merge everything into ONE complete final JSON covering 1..last_question with NO duplicates.
 """
@@ -121,9 +122,9 @@ Return a single valid JSON file (downloadable code block) matching this exact sc
 Title: {chapter_title}
 Mode: {"Custom Test (/test)" if is_test else "Quizzy Chapter"}
 {resume_block}
-=== HOW TO USE THE ATTACHED FILES ===
-- You have the original PDF AND the MinerU `.json` / `.md` draft file.
-- Use MinerU text as a speed aid, but ALWAYS verify every single word, equation, table, diagram, option, and Answer Key against the actual PDF pages!
+=== HOW TO USE THE ATTACHED FILES (2 FILES ONLY) ===
+- You have the original PDF AND this single `.json` file (which contains these `instructions` plus the MinerU draft in `mineru_content_list`, or partial progress in `qs`/`ak`).
+- Use the MinerU text as a speed aid, but ALWAYS verify every single word, equation, table, diagram, option, and Answer Key against the actual PDF pages!
 - Skip running headers/footers, watermarks, page numbers, and trailing Hints/Solutions after the Answer Key (only read Answer Key for `correct`).
 
 === STRICT EXTRACTION RULES ===
@@ -165,17 +166,24 @@ def build_partial_progress_payload(
     remaining_pages: list[int],
     output_mode: str = "quizzy",
     error_reason: str = "",
+    instructions: str | None = None,
 ) -> dict[str, Any]:
     """Serializable checkpoint payload sent to the user whenever extraction stops early."""
-    return {
-        "format": "minerunet_partial_v1",
-        "output_mode": output_mode,
-        "chapter": chapter_title,
-        "last_page_done": last_page_done,
-        "total_pages": total_pages,
-        "remaining_pages": remaining_pages,
-        "questions_done": len(ordered_qs),
-        "error_reason": str(error_reason)[:500],
-        "ak": {str(k): int(v) for k, v in sorted(ak_map.items())},
-        "qs": ordered_qs,
-    }
+    payload: dict[str, Any] = {}
+    if instructions:
+        payload["instructions"] = instructions
+    payload.update(
+        {
+            "format": "minerunet_partial_v1",
+            "output_mode": output_mode,
+            "chapter": chapter_title,
+            "last_page_done": last_page_done,
+            "total_pages": total_pages,
+            "remaining_pages": remaining_pages,
+            "questions_done": len(ordered_qs),
+            "error_reason": str(error_reason)[:500],
+            "ak": {str(k): int(v) for k, v in sorted(ak_map.items())},
+            "qs": ordered_qs,
+        }
+    )
+    return payload

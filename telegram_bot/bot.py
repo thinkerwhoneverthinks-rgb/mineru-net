@@ -7,7 +7,7 @@ Features:
 - Unified pinned message persists encrypted `/apikey`, `/models` selection, and daily `/quota`
   usage across Render restarts and redeploys.
 - Partial progress delivery if a model hits quota mid-PDF (sends partial HTML/ZIP +
-  `partial_progress.json` + `RESUME_PROMPT.txt` so zero quota is wasted).
+  `partial_progress.json` with embedded resume prompt so zero quota is wasted).
 - Commands: `/start`, `/apikey`, `/models`, `/quota`, `/mnet`, `/build`, `/test`, `/crop`,
   `/queue`, `/cancel`, `/help`.
 """
@@ -29,6 +29,7 @@ from typing import Any
 
 from aiohttp import web
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -305,9 +306,58 @@ async def _safe_edit(
         pass
 
 
+async def _retry_tg(coro_factory: Any, label: str = "Telegram call", max_attempts: int = 4, base_delay: float = 3.0) -> Any:
+    """Retry transient Telegram API timeouts/network errors with backoff."""
+    last_exc: Exception | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await coro_factory()
+        except RetryAfter as exc:
+            last_exc = exc
+            wait_s = max(float(getattr(exc, "retry_after", 3) or 3) + 1.0, base_delay)
+            if attempt == max_attempts:
+                raise
+            print(f"[BOT] {label} hit RetryAfter; retrying in {wait_s:.1f}s (attempt {attempt}/{max_attempts})", flush=True)
+            await asyncio.sleep(wait_s)
+        except (TimedOut, NetworkError, asyncio.TimeoutError) as exc:
+            last_exc = exc
+            if attempt == max_attempts:
+                raise
+            wait_s = min(30.0, base_delay * attempt)
+            print(f"[BOT] {label} failed ({exc}); retrying in {wait_s:.1f}s (attempt {attempt}/{max_attempts})", flush=True)
+            await asyncio.sleep(wait_s)
+    if last_exc is not None:
+        raise last_exc
+
+
+async def _download_tg_file(bot: Any, file_id: str, dest_path: Path, label: str = "file") -> None:
+    """Download a Telegram file with generous retries on timeouts."""
+    async def _do() -> None:
+        tg_file = await bot.get_file(file_id, read_timeout=120, write_timeout=120, connect_timeout=30)
+        await tg_file.download_to_drive(
+            custom_path=str(dest_path),
+            read_timeout=180,
+            write_timeout=180,
+            connect_timeout=30,
+        )
+
+    await _retry_tg(_do, label=f"download {label}", max_attempts=4, base_delay=3.0)
+
+
 async def _send_doc(bot: Any, chat_id: int, file_path: Path, caption: str) -> None:
-    with file_path.open("rb") as f:
-        await bot.send_document(chat_id=chat_id, document=f, filename=file_path.name, caption=caption[:1000])
+    async def _do() -> None:
+        with file_path.open("rb") as f:
+            await bot.send_document(
+                chat_id=chat_id,
+                document=f,
+                filename=file_path.name,
+                caption=caption[:1000],
+                read_timeout=180,
+                write_timeout=300,
+                connect_timeout=30,
+            )
+
+    await _retry_tg(_do, label=f"send {file_path.name}", max_attempts=4, base_delay=4.0)
 
 
 def _models_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
@@ -362,10 +412,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "*1. Quick Conversion (Full AI)*\n"
         "• Send any `.pdf` → MinerU draft + Gemini extraction + 4-point & table audit → standalone `.html`, `.zip`, and summary table.\n"
         "• Add a caption on the PDF to set a custom chapter name (or include `old allen` / `new allen`).\n"
-        "• If quota runs out mid-PDF, the bot *saves & sends partial progress* (`.html`, `.zip`, `partial_progress.json`, `RESUME_PROMPT.txt`) so zero quota is wasted.\n\n"
+        "• If quota runs out mid-PDF, the bot *saves & sends partial progress* (`.html`, `.zip`, `partial_progress.json` with the resume prompt already inside) so zero quota is wasted.\n\n"
         "*2. Free Workflow: `/mnet` → Gemini Chat → `/build`*\n"
         "• `/mnet` — toggle MinerU-only mode (0 Gemini calls). Optional: `/mnet Chapter Name` or `/mnet off`.\n"
-        "• Upload *3 files* to Gemini chat: *PDF* + `*_mineru.json` + `*_AI_CHAT_PROMPT.txt` (do NOT upload `*_mineru_images.zip` to Gemini).\n"
+        "• Upload just *2 files* to Gemini chat: *PDF* + `*_mineru.json` (the full prompt is already inside the JSON! Do NOT upload `*_mineru_images.zip` to Gemini).\n"
         "• Send the final `.json` back here (or reply to `*_mineru_images.zip` with your `.json`).\n"
         "• If your JSON references `images/...` files, the bot will ask you to send/reply with `*_mineru_images.zip` (or tap *Build without images*).\n"
         "• `/build Name` — set custom name for the next `.json` upload.\n\n"
@@ -565,7 +615,8 @@ async def cmd_mnet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         STATE.user_mnet_mode[chat_id] = True
         await update.message.reply_text(
             f"📦 *MinerU-only mode ON* — next PDF will be exported as *{arg}*.\n"
-            "You'll receive MinerU `.json`, `.md`, images `.zip`, and `AI_CHAT_PROMPT.txt`.\n"
+            "You'll receive `*_mineru.json` (with the full AI prompt already inside!), `.md`, and images `.zip`.\n"
+            "Upload just 2 files to Gemini chat: your PDF + `*_mineru.json`.\n"
             "Use `/mnet off` to switch back.",
             parse_mode="Markdown",
         )
@@ -575,8 +626,8 @@ async def cmd_mnet(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if new_val:
         await update.message.reply_text(
             "📦 *MinerU-only mode ON*\n"
-            "Send your PDF → you'll get MinerU `.json`, `.md`, images `.zip`, and `AI_CHAT_PROMPT.txt`.\n"
-            "Upload your PDF + MinerU file + prompt file to Gemini chat, then send the final `.json` back here with `/build`!\n"
+            "Send your PDF → you'll get `*_mineru.json` (with the full AI prompt already inside!), `.md`, and images `.zip`.\n"
+            "Upload just 2 files to Gemini chat: your PDF + `*_mineru.json`, then send the final `.json` back here with `/build`!\n"
             "Send `/mnet` again or `/mnet off` to return to full AI mode.",
             parse_mode="Markdown",
         )
@@ -1081,8 +1132,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         ref_count = 0
         tmp_scan = JOBS_DIR / f"scan_{uuid.uuid4().hex[:8]}.json"
         try:
-            tg_f = await context.bot.get_file(doc.file_id)
-            await tg_f.download_to_drive(custom_path=str(tmp_scan))
+            await _download_tg_file(context.bot, doc.file_id, tmp_scan, label=fname)
             ref_count = _count_local_image_refs(tmp_scan.read_text(encoding="utf-8", errors="ignore"))
         except Exception:
             ref_count = 0
@@ -1246,8 +1296,7 @@ async def _run_job(app: Application, job: PdfJob) -> None:
 
     try:
         await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading {job.file_name}...", _cancel_markup(job.job_id))
-        tg_file = await app.bot.get_file(job.file_id)
-        await tg_file.download_to_drive(custom_path=str(in_path))
+        await _download_tg_file(app.bot, job.file_id, in_path, label=job.file_name)
         if job.cancelled:
             return
 
@@ -1273,24 +1322,21 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         if job.images_zip_file_id:
             zip_in_path = job_dir / (job.images_zip_name or "images.zip")
             await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading images zip {zip_in_path.name}...", _cancel_markup(job.job_id))
-            tg_zip = await app.bot.get_file(job.images_zip_file_id)
-            await tg_zip.download_to_drive(custom_path=str(zip_in_path))
+            await _download_tg_file(app.bot, job.images_zip_file_id, zip_in_path, label=zip_in_path.name)
             if job.cancelled:
                 return
             cmd.extend(["--images-zip", str(zip_in_path)])
         if job.ak_pdf_file_id:
             ak_in_path = job_dir / (job.ak_pdf_name or "answer_key.pdf")
             await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading Answer Key {ak_in_path.name}...", _cancel_markup(job.job_id))
-            tg_ak = await app.bot.get_file(job.ak_pdf_file_id)
-            await tg_ak.download_to_drive(custom_path=str(ak_in_path))
+            await _download_tg_file(app.bot, job.ak_pdf_file_id, ak_in_path, label=ak_in_path.name)
             if job.cancelled:
                 return
             cmd.extend(["--ak-pdf", str(ak_in_path)])
         if job.sol_pdf_file_id:
             sol_in_path = job_dir / (job.sol_pdf_name or "solutions.pdf")
             await _safe_edit(app, job.chat_id, job.status_message_id, f"⬇️ Downloading Solutions {sol_in_path.name}...", _cancel_markup(job.job_id))
-            tg_sol = await app.bot.get_file(job.sol_pdf_file_id)
-            await tg_sol.download_to_drive(custom_path=str(sol_in_path))
+            await _download_tg_file(app.bot, job.sol_pdf_file_id, sol_in_path, label=sol_in_path.name)
             if job.cancelled:
                 return
             cmd.extend(["--sol-pdf", str(sol_in_path)])
@@ -1312,36 +1358,64 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             env.pop("GEMINI_API_KEY", None)
             env.pop("GOOGLE_API_KEY", None)
 
-        with stderr_log.open("wb") as err_f:
-            proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env, stderr=err_f)
-            STATE.active_proc = proc
-            last_txt = ""
-            last_edit = 0.0
-            while proc.returncode is None:
-                await asyncio.sleep(2.5)
-                if status_file.is_file():
-                    try:
-                        cur = status_file.read_text(encoding="utf-8").strip()
-                    except OSError:
-                        cur = ""
-                    if cur and cur != last_txt and (time.time() - last_edit) >= 3.0:
-                        last_txt = cur
-                        last_edit = time.time()
-                        await _safe_edit(app, job.chat_id, job.status_message_id, cur, _cancel_markup(job.job_id))
-            rc = await proc.wait()
-            STATE.active_proc = None
+        max_worker_attempts = 2
+        res: dict[str, Any] = {}
+        for attempt in range(1, max_worker_attempts + 1):
+            if attempt > 1:
+                try:
+                    result_path.unlink()
+                except OSError:
+                    pass
+                await _safe_edit(
+                    app,
+                    job.chat_id,
+                    job.status_message_id,
+                    f"⏳ Timeout on {job.file_name} — retrying (attempt {attempt}/{max_worker_attempts})...",
+                    _cancel_markup(job.job_id),
+                )
+                await asyncio.sleep(5)
+                if job.cancelled:
+                    await _safe_edit(app, job.chat_id, job.status_message_id, f"❌ Cancelled: {job.file_name}")
+                    return
 
-        if job.cancelled:
-            await _safe_edit(app, job.chat_id, job.status_message_id, f"❌ Cancelled: {job.file_name}")
-            return
+            with stderr_log.open("wb") as err_f:
+                proc = await asyncio.create_subprocess_exec(*cmd, cwd=str(ROOT_DIR), env=env, stderr=err_f)
+                STATE.active_proc = proc
+                last_txt = ""
+                last_edit = 0.0
+                while proc.returncode is None:
+                    await asyncio.sleep(2.5)
+                    if status_file.is_file():
+                        try:
+                            cur = status_file.read_text(encoding="utf-8").strip()
+                        except OSError:
+                            cur = ""
+                        if cur and cur != last_txt and (time.time() - last_edit) >= 3.0:
+                            last_txt = cur
+                            last_edit = time.time()
+                            await _safe_edit(app, job.chat_id, job.status_message_id, cur, _cancel_markup(job.job_id))
+                rc = await proc.wait()
+                STATE.active_proc = None
 
-        if not result_path.is_file():
-            err_tail = stderr_log.read_text(encoding="utf-8", errors="ignore")[-1200:] if stderr_log.is_file() else ""
-            oom_hint = " (likely out-of-memory kill on Render Free 512MB)" if rc in (137, -9) else ""
-            raise RuntimeError(f"Worker exited with code {rc}{oom_hint}\n{err_tail}")
-        res = json.loads(result_path.read_text(encoding="utf-8"))
-        if not res.get("ok"):
-            raise RuntimeError(res.get("error") or "Processing failed")
+            if job.cancelled:
+                await _safe_edit(app, job.chat_id, job.status_message_id, f"❌ Cancelled: {job.file_name}")
+                return
+
+            if not result_path.is_file():
+                err_tail = stderr_log.read_text(encoding="utf-8", errors="ignore")[-1200:] if stderr_log.is_file() else ""
+                is_timeout = "timed out" in err_tail.lower() or "timeouterror" in err_tail.lower()
+                if is_timeout and attempt < max_worker_attempts:
+                    continue
+                oom_hint = " (likely out-of-memory kill on Render Free 512MB)" if rc in (137, -9) else ""
+                raise RuntimeError(f"Worker exited with code {rc}{oom_hint}\n{err_tail}")
+            res = json.loads(result_path.read_text(encoding="utf-8"))
+            if not res.get("ok"):
+                err_str = str(res.get("error") or "Processing failed")
+                is_timeout = "timed out" in err_str.lower() or "timeouterror" in err_str.lower()
+                if is_timeout and attempt < max_worker_attempts:
+                    continue
+                raise RuntimeError(err_str)
+            break
 
         if res.get("mode") == "mineru_only":
             for fp_str in res.get("files_to_send") or []:
@@ -1369,7 +1443,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
                     f"⚠️ Stopped after page {res.get('partial_last_page')}/{res.get('total_pages')} "
                     f"({res.get('total_questions')} Qs saved).\n"
                     f"Reason: {str(res.get('partial_error') or '')[:300]}\n\n"
-                    "Upload your PDF + `partial_progress.json` + `RESUME_PROMPT.txt` to Gemini chat to finish "
+                    "Upload just 2 files to Gemini chat: your PDF + `partial_progress.json` "
+                    "(the resume prompt is already inside the JSON!) to finish "
                     "the remaining pages for free, then send the final `.json` back with `/build`!"
                 ),
             )
@@ -1477,7 +1552,17 @@ def main() -> None:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN environment variable.")
 
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    app = Application.builder().token(token).post_init(_post_init).build()
+    app = (
+        Application.builder()
+        .token(token)
+        .connect_timeout(30.0)
+        .read_timeout(120.0)
+        .write_timeout(120.0)
+        .pool_timeout(30.0)
+        .media_write_timeout(300.0)
+        .post_init(_post_init)
+        .build()
+    )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("apikey", cmd_apikey))

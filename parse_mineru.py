@@ -570,22 +570,39 @@ def process_pdf_in_chunks(
             chunk_records.append((chunk_path, start_page, end_page, existing_extract))
             continue
 
-        extracted_list = run_batch_and_download(
-            files=[chunk_path],
-            headers=headers,
-            model_version=model_version,
-            ocr_mode=ocr_mode,
-            enable_formula=enable_formula,
-            enable_table=enable_table,
-            language=language,
-            output_dir=chunks_extract_dir,
-            poll_interval=poll_interval,
-            timeout_seconds=timeout_seconds,
-            upload_attempts=upload_attempts,
-            forced_ocr=is_ocr,
-        )
-        if not extracted_list:
-            raise RuntimeError(f"Chunk parsing failed for {chunk_path.name}")
+        per_chunk_timeout = min(timeout_seconds, 600)
+        max_chunk_attempts = 3
+        extracted_list: list[Path] = []
+        for attempt in range(1, max_chunk_attempts + 1):
+            try:
+                extracted_list = run_batch_and_download(
+                    files=[chunk_path],
+                    headers=headers,
+                    model_version=model_version,
+                    ocr_mode=ocr_mode,
+                    enable_formula=enable_formula,
+                    enable_table=enable_table,
+                    language=language,
+                    output_dir=chunks_extract_dir,
+                    poll_interval=poll_interval,
+                    timeout_seconds=per_chunk_timeout,
+                    upload_attempts=upload_attempts,
+                    forced_ocr=is_ocr,
+                )
+                if not extracted_list:
+                    raise RuntimeError(f"Chunk parsing returned no output for {chunk_path.name}")
+                break
+            except (TimeoutError, requests.RequestException, RuntimeError) as exc:
+                if attempt == max_chunk_attempts:
+                    raise RuntimeError(
+                        f"Chunk parsing failed for {chunk_path.name} after {max_chunk_attempts} attempts: {exc}"
+                    ) from exc
+                wait_s = min(30, 5 * attempt)
+                print(
+                    f"  [CHUNK RETRY] {chunk_path.name} attempt {attempt}/{max_chunk_attempts} failed "
+                    f"({exc}); retrying in {wait_s}s..."
+                )
+                time.sleep(wait_s)
         chunk_records.append((chunk_path, start_page, end_page, extracted_list[0]))
 
     merged_dir = merge_chunk_outputs(pdf_path, chunk_records, output_dir)
