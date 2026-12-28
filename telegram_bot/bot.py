@@ -385,7 +385,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     uid = update.effective_user.id if update.effective_user else None
     cur_crop = STATE.get_cropper(chat_id)
     cur_out = "Custom Test (/test)" if STATE.get_output_mode(chat_id) == "test" else "Quizzy Chapter"
-    cur_mnet = "MinerU Only (/mnet)" if STATE.is_mnet_mode(chat_id) else "Full AI + MinerU"
+    if STATE.is_v3_mode(chat_id):
+        cur_mnet = "v3 Gemini Check (/v3)"
+    elif STATE.is_mnet_mode(chat_id):
+        cur_mnet = "MinerU Only (/mnet)"
+    else:
+        cur_mnet = "Full AI + MinerU"
     pinned_keys, _enc, quota_state, sel_models, _pin = await _load_pin_state(context.bot, chat_id)
     if pinned_keys:
         key_status = f"Pinned ({len(pinned_keys)} key{'s' if len(pinned_keys) != 1 else ''})"
@@ -404,7 +409,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• Pipeline: *{cur_mnet}* · Output: *{cur_out}*\n"
         f"• Allen cropper: *{cropper_label(cur_crop)}*\n\n"
         "Send any *PDF* (or a *JSON* from AI chat to build HTML with 0 AI calls).\n"
-        "Commands: `/apikey` `/models` `/quota` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
+        "Commands: `/apikey` `/models` `/quota` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
         parse_mode="Markdown",
     )
 
@@ -414,6 +419,11 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "📖 *Minerunet Bot — Complete Help Guide*\n\n"
+        "*0. v3 Mode: `/v3` (Gemini Check — Fast & Accurate)*\n"
+        "• `/v3` — toggle v3 mode (0 Gemini API calls). Optional: `/v3 Chapter Name` or `/v3 off`.\n"
+        "• Bot runs MinerU → converts to draft Quizzy JSON → sends 1 bundle ZIP + 6-page PDF/JSON pairs.\n"
+        "• Upload PDF + Draft JSON to Gemini chat → paste Gemini's 3k-char patch boxes back one by one.\n"
+        "• Tap *✅ Done Chunk X* between chunks, and *🚀 Build Now* when finished!\n\n"
         "*1. Quick Conversion (Full AI)*\n"
         "• Send any `.pdf` → MinerU draft + Gemini extraction + 4-point & table audit → standalone `.html`, `.zip`, and summary table.\n"
         "• Add a caption on the PDF to set a custom chapter name (or include `old allen` / `new allen`).\n"
@@ -1739,6 +1749,7 @@ async def _post_init(app: Application) -> None:
             BotCommand("models", "Select Gemini models (saved in pin)"),
             BotCommand("quota", "View/reset today's pinned Gemini quota"),
             BotCommand("mnet", "MinerU-only export + AI chat prompt"),
+            BotCommand("v3", "v3 Gemini Check: draft JSON + 3k patch boxes"),
             BotCommand("test", "Toggle Custom Test HTML mode"),
             BotCommand("build", "Build HTML/ZIP from uploaded JSON"),
             BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
