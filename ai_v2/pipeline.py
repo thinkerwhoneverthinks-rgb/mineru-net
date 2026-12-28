@@ -656,6 +656,7 @@ def run_ai_v2_pipeline(
     is_partial = False
     partial_error = ""
     partial_files: list[str] = []
+    partial_items: list[dict[str, str]] = []
     partial_last_page = 0
     partial_remaining: list[int] = []
     total_q_pages = 0
@@ -706,6 +707,20 @@ def run_ai_v2_pipeline(
             "Packaging partial progress + AI chat resume prompt..."
         )
         p_slug = slugify(chapter_title)
+        raw_cl, raw_md = _load_mineru_data(ocr_dir)
+        bundle_zip_p = out_dir / f"{p_slug}_mineru_bundle.zip"
+        has_bundle = _build_mineru_bundle_zip(ocr_dir, bundle_zip_p, p_slug)
+
+        partial_items: list[dict[str, str]] = []
+        if has_bundle:
+            partial_items.append(
+                {
+                    "path": str(bundle_zip_p),
+                    "caption": f"🗄️ Bundle ZIP (keep for /build): {bundle_zip_p.name}",
+                }
+            )
+            partial_files.append(str(bundle_zip_p))
+
         resume_prompt = build_ai_chat_prompt(
             chapter_title=chapter_title,
             output_mode=output_mode,
@@ -727,14 +742,56 @@ def run_ai_v2_pipeline(
             output_mode=output_mode,
             error_reason=partial_error,
             instructions=resume_prompt,
+            mineru_content_list=raw_cl,
+            mineru_markdown=raw_md,
         )
         partial_json_p.write_text(json.dumps(partial_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        partial_files.append(str(partial_json_p))
-        if ocr_dir is not None:
-            for cl in sorted(ocr_dir.glob("*_content_list.json"))[:1]:
-                partial_files.append(str(cl))
-            for md in sorted(ocr_dir.glob("*.md"))[:1]:
-                partial_files.append(str(md))
+
+        chunk_pages_size = 6
+        rem_sorted = sorted({int(p) for p in (partial_remaining or []) if int(p) > 0})
+        if len(rem_sorted) > chunk_pages_size and pdf_path.is_file():
+            chunks_meta = _build_pdf_json_chunks(
+                pdf_path=pdf_path,
+                export_dir=out_dir / "chunks",
+                slug=p_slug,
+                chapter_title=chapter_title,
+                output_mode=output_mode,
+                page_numbers=rem_sorted,
+                total_pages=total_q_pages or len(rem_sorted),
+                raw_cl=raw_cl,
+                raw_md=raw_md,
+                chunk_size=chunk_pages_size,
+                partial_qs=ordered_qs,
+                partial_ak=ak_map,
+                partial_info={
+                    "last_page_done": partial_last_page,
+                    "total_pages": total_q_pages,
+                    "remaining_pages": rem_sorted,
+                    "questions_done": len(ordered_qs),
+                },
+            )
+            for cm in chunks_meta:
+                partial_items.append(
+                    {
+                        "path": cm["pdf_path"],
+                        "caption": f"📤 Chunk {cm['index']}/{cm['total']} (pages {cm['pages_label']}) — PDF",
+                    }
+                )
+                partial_items.append(
+                    {
+                        "path": cm["json_path"],
+                        "caption": f"📤 Chunk {cm['index']}/{cm['total']} (pages {cm['pages_label']}) — JSON (with prompt + MinerU)",
+                    }
+                )
+                partial_files.extend([cm["pdf_path"], cm["json_path"]])
+        else:
+            partial_items.append(
+                {
+                    "path": str(partial_json_p),
+                    "caption": f"📤 Upload to Gemini (with your PDF): {partial_json_p.name}",
+                }
+            )
+            partial_files.append(str(partial_json_p))
     except Exception:
         _flush_quota()
         raise
@@ -1003,6 +1060,7 @@ def run_ai_v2_pipeline(
         "total_pages": total_q_pages,
         "partial_remaining": partial_remaining,
         "partial_files": partial_files,
+        "partial_items": partial_items,
         "pdf_name": pdf_path.name,
         "chapter": chapter_title,
         "slug": slug,
@@ -1033,6 +1091,152 @@ def run_ai_v2_pipeline(
             f"TablesOK: {final_checks['tables_ok']}"
         ),
     }
+
+
+def _load_mineru_data(ocr_dir: Path | None) -> tuple[Any | None, str | None]:
+    """Load raw MinerU content_list JSON and markdown text from ocr_dir."""
+    if ocr_dir is None or not ocr_dir.is_dir():
+        return None, None
+    raw_cl: Any | None = None
+    raw_md: str | None = None
+    cl_files = sorted(ocr_dir.glob("*_content_list.json"))
+    if cl_files:
+        try:
+            raw_cl = json.loads(cl_files[0].read_text(encoding="utf-8"))
+        except Exception:
+            raw_cl = cl_files[0].read_text(encoding="utf-8", errors="ignore")
+    md_files = sorted(ocr_dir.glob("*.md"))
+    if md_files:
+        raw_md = md_files[0].read_text(encoding="utf-8", errors="ignore")
+    return raw_cl, raw_md
+
+
+def _build_mineru_bundle_zip(ocr_dir: Path | None, dst_zip: Path, slug: str) -> bool:
+    """Create ONE zip holding MinerU images + .md + raw content_list.json.
+    `/build` extracts images/* from this zip automatically and ignores .md/.json."""
+    if ocr_dir is None or not ocr_dir.is_dir():
+        return False
+    added = 0
+    dst_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        cl_files = sorted(ocr_dir.glob("*_content_list.json"))
+        if cl_files:
+            zf.write(cl_files[0], arcname=f"{slug}_content_list.json")
+            added += 1
+        md_files = sorted(ocr_dir.glob("*.md"))
+        if md_files:
+            zf.write(md_files[0], arcname=f"{slug}_mineru.md")
+            added += 1
+        imgs_dir = ocr_dir / "images"
+        if imgs_dir.is_dir():
+            for img in sorted(imgs_dir.iterdir()):
+                if img.is_file():
+                    zf.write(img, arcname=f"images/{img.name}")
+                    added += 1
+    if added == 0:
+        try:
+            dst_zip.unlink()
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _filter_mineru_for_pages(raw_cl: Any | None, page_numbers_1based: list[int]) -> Any | None:
+    """Keep only MinerU content_list blocks matching the given 1-based PDF pages."""
+    if not isinstance(raw_cl, list):
+        return raw_cl
+    allowed_0based = {p - 1 for p in page_numbers_1based}
+    return [b for b in raw_cl if isinstance(b, dict) and b.get("page_idx") in allowed_0based]
+
+
+def _format_page_range_label(page_numbers: list[int]) -> str:
+    if not page_numbers:
+        return "?"
+    if len(page_numbers) == 1:
+        return str(page_numbers[0])
+    if page_numbers == list(range(page_numbers[0], page_numbers[-1] + 1)):
+        return f"{page_numbers[0]}-{page_numbers[-1]}"
+    return ",".join(str(p) for p in page_numbers)
+
+
+def _build_pdf_json_chunks(
+    pdf_path: Path,
+    export_dir: Path,
+    slug: str,
+    chapter_title: str,
+    output_mode: str,
+    page_numbers: list[int],
+    total_pages: int,
+    raw_cl: Any | None,
+    raw_md: str | None,
+    chunk_size: int = 6,
+    partial_qs: list[dict[str, Any]] | None = None,
+    partial_ak: dict[int, int] | None = None,
+    partial_info: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Split selected 1-based PDF pages into `chunk_size`-page PDF + JSON pairs,
+    each JSON containing tailored instructions + matching MinerU draft blocks."""
+    export_dir.mkdir(parents=True, exist_ok=True)
+    groups = [page_numbers[i : i + chunk_size] for i in range(0, len(page_numbers), chunk_size)]
+    total_chunks = len(groups)
+    out_chunks: list[dict[str, Any]] = []
+
+    with fitz.open(pdf_path) as src_doc:
+        src_len = len(src_doc)
+        for idx, pages in enumerate(groups, start=1):
+            label = _format_page_range_label(pages)
+            pdf_out = export_dir / f"chunk_{idx}_of_{total_chunks}_{slug}.pdf"
+            json_out = export_dir / f"chunk_{idx}_of_{total_chunks}_{slug}.json"
+
+            chunk_doc = fitz.open()
+            try:
+                for p1 in pages:
+                    p0 = p1 - 1
+                    if 0 <= p0 < src_len:
+                        chunk_doc.insert_pdf(src_doc, from_page=p0, to_page=p0)
+                chunk_doc.save(str(pdf_out), deflate=True)
+            finally:
+                chunk_doc.close()
+
+            chunk_info = {
+                "chunk_index": idx,
+                "total_chunks": total_chunks,
+                "page_range": label,
+                "total_pages": total_pages,
+            }
+            prompt_txt = build_ai_chat_prompt(
+                chapter_title=chapter_title,
+                output_mode=output_mode,
+                partial_info=partial_info if idx == 1 else None,
+                chunk_info=chunk_info,
+            )
+            filtered_cl = _filter_mineru_for_pages(raw_cl, pages)
+            payload: dict[str, Any] = {
+                "instructions": prompt_txt,
+                "chunk_info": chunk_info,
+                "chapter": chapter_title,
+                "output_mode": output_mode,
+            }
+            if idx == 1 and partial_qs is not None:
+                payload["qs"] = partial_qs
+                payload["ak"] = {str(k): int(v) for k, v in sorted((partial_ak or {}).items())}
+            if filtered_cl is not None:
+                payload["mineru_content_list"] = filtered_cl
+            elif raw_md:
+                payload["mineru_markdown"] = raw_md
+            json_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            out_chunks.append(
+                {
+                    "index": idx,
+                    "total": total_chunks,
+                    "pages_label": label,
+                    "pdf_path": str(pdf_out),
+                    "json_path": str(json_out),
+                }
+            )
+    return out_chunks
 
 
 def run_mineru_only_pipeline(
@@ -1085,42 +1289,88 @@ def run_mineru_only_pipeline(
 
     slug = slugify(chapter_title)
     files_to_send: list[str] = []
+    send_items: list[dict[str, str]] = []
 
-    ai_prompt = build_ai_chat_prompt(chapter_title=chapter_title, output_mode=output_mode)
-    cl_files = sorted(ocr_dir.glob("*_content_list.json"))
-    md_files = sorted(ocr_dir.glob("*.md"))
+    raw_cl, raw_md = _load_mineru_data(ocr_dir)
+    bundle_zip_p = export_dir / f"{slug}_mineru_bundle.zip"
+    has_bundle = _build_mineru_bundle_zip(ocr_dir, bundle_zip_p, slug)
+    if has_bundle:
+        send_items.append(
+            {
+                "path": str(bundle_zip_p),
+                "caption": f"🗄️ Bundle ZIP (keep for /build): {bundle_zip_p.name}",
+            }
+        )
+        files_to_send.append(str(bundle_zip_p))
 
-    dst_cl = export_dir / f"{slug}_mineru.json"
-    wrapped_mineru: dict[str, Any] = {
-        "instructions": ai_prompt,
-        "chapter": chapter_title,
-        "output_mode": output_mode,
-    }
-    if cl_files:
-        try:
-            raw_cl = json.loads(cl_files[0].read_text(encoding="utf-8"))
-        except Exception:
-            raw_cl = cl_files[0].read_text(encoding="utf-8", errors="ignore")
-        wrapped_mineru["mineru_content_list"] = raw_cl
-    elif md_files:
-        wrapped_mineru["mineru_markdown"] = md_files[0].read_text(encoding="utf-8", errors="ignore")
-    dst_cl.write_text(json.dumps(wrapped_mineru, ensure_ascii=False, indent=2), encoding="utf-8")
-    files_to_send.append(str(dst_cl))
+    total_pages = 0
+    try:
+        with fitz.open(pdf_path) as _doc:
+            total_pages = len(_doc)
+    except Exception:
+        total_pages = 0
 
-    if md_files:
-        dst_md = export_dir / f"{slug}_mineru.md"
-        shutil.copy2(md_files[0], dst_md)
-        files_to_send.append(str(dst_md))
-
-    imgs_dir = ocr_dir / "images"
-    if imgs_dir.is_dir():
-        img_files = [p for p in sorted(imgs_dir.iterdir()) if p.is_file()]
-        if img_files:
-            zp = export_dir / f"{slug}_mineru_images.zip"
-            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-                for img in img_files:
-                    zf.write(img, arcname=f"images/{img.name}")
-            files_to_send.append(str(zp))
+    chunk_size = 6
+    if total_pages > chunk_size:
+        chunks_meta = _build_pdf_json_chunks(
+            pdf_path=pdf_path,
+            export_dir=export_dir / "chunks",
+            slug=slug,
+            chapter_title=chapter_title,
+            output_mode=output_mode,
+            page_numbers=list(range(1, total_pages + 1)),
+            total_pages=total_pages,
+            raw_cl=raw_cl,
+            raw_md=raw_md,
+            chunk_size=chunk_size,
+        )
+        for cm in chunks_meta:
+            send_items.append(
+                {
+                    "path": cm["pdf_path"],
+                    "caption": f"📤 Chunk {cm['index']}/{cm['total']} (pages {cm['pages_label']}) — PDF",
+                }
+            )
+            send_items.append(
+                {
+                    "path": cm["json_path"],
+                    "caption": f"📤 Chunk {cm['index']}/{cm['total']} (pages {cm['pages_label']}) — JSON (with prompt + MinerU)",
+                }
+            )
+            files_to_send.extend([cm["pdf_path"], cm["json_path"]])
+        summary_msg = (
+            f"📦 MinerU Complete: {chapter_title} ({_format_elapsed(time.time() - t0)}, {total_pages} pages)\n"
+            f"Split into {len(chunks_meta)} chunk(s) of up to {chunk_size} pages so Gemini won't truncate!\n\n"
+            "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
+            "• Upload each chunk pair (PDF + matching JSON) to Gemini chat one chunk at a time.\n"
+            "• When done, send the final merged `.json` back here with `/build`!"
+        )
+    else:
+        ai_prompt = build_ai_chat_prompt(chapter_title=chapter_title, output_mode=output_mode)
+        dst_cl = export_dir / f"{slug}_mineru.json"
+        wrapped_mineru: dict[str, Any] = {
+            "instructions": ai_prompt,
+            "chapter": chapter_title,
+            "output_mode": output_mode,
+        }
+        if raw_cl is not None:
+            wrapped_mineru["mineru_content_list"] = raw_cl
+        elif raw_md:
+            wrapped_mineru["mineru_markdown"] = raw_md
+        dst_cl.write_text(json.dumps(wrapped_mineru, ensure_ascii=False, indent=2), encoding="utf-8")
+        send_items.append(
+            {
+                "path": str(dst_cl),
+                "caption": f"📤 Upload to Gemini (with your PDF): {dst_cl.name}",
+            }
+        )
+        files_to_send.append(str(dst_cl))
+        summary_msg = (
+            f"📦 MinerU Complete: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
+            f"• Keep `{bundle_zip_p.name}` for `/build` later (do NOT upload it to Gemini).\n"
+            f"• Upload just 2 files to Gemini chat: your PDF + `{dst_cl.name}` (prompt + MinerU are already inside!).\n"
+            "• Then send the final `.json` back here with `/build`!"
+        )
 
     elapsed_s = time.time() - t0
     return {
@@ -1132,12 +1382,8 @@ def run_mineru_only_pipeline(
         "elapsed_seconds": round(elapsed_s, 1),
         "elapsed_text": _format_elapsed(elapsed_s),
         "files_to_send": files_to_send,
-        "compact_summary": (
-            f"📦 MinerU Complete: {chapter_title} ({_format_elapsed(elapsed_s)})\n"
-            f"Upload just 2 files to Gemini chat: your PDF + {slug}_mineru.json "
-            "(the full prompt is already inside the JSON!).\n"
-            "Then send the final JSON back here with /build (or just upload the .json file)!"
-        ),
+        "send_items": send_items,
+        "compact_summary": summary_msg,
     }
 
 

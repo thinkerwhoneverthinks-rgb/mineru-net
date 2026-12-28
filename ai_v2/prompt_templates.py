@@ -10,11 +10,26 @@ def build_ai_chat_prompt(
     chapter_title: str,
     output_mode: str = "quizzy",
     partial_info: dict[str, Any] | None = None,
+    chunk_info: dict[str, Any] | None = None,
 ) -> str:
     """Generate a self-contained prompt embedded inside the exported JSON file
     (`instructions` field) so the user only uploads 2 files to AI chat:
-    the original PDF and the `.json` file."""
+    the original PDF (or chunk PDF) and the `.json` file."""
     is_test = (output_mode or "").lower() == "test"
+
+    chunk_block = ""
+    if chunk_info:
+        ci = chunk_info.get("chunk_index", 1)
+        ct = chunk_info.get("total_chunks", 1)
+        pr = chunk_info.get("page_range", "?")
+        tp = chunk_info.get("total_pages", "?")
+        chunk_block = f"""
+=== CHUNK {ci} OF {ct} (PDF pages {pr} of {tp}) ===
+- This upload contains ONLY pages {pr} of the full PDF and the matching MinerU draft blocks in `mineru_content_list`.
+- Extract EVERY question that appears on these pages (and any Answer Key table if printed on these pages).
+- Do NOT invent or skip questions from other pages outside this chunk.
+- Keep exact original printed question numbers so all chunks can be merged cleanly.
+"""
 
     resume_block = ""
     if partial_info:
@@ -27,7 +42,7 @@ def build_ai_chat_prompt(
 This JSON already extracted {done_qs} question(s) in `qs` (and answer key in `ak`) up to PDF page {done_p} of {tot_p}.
 Remaining page(s) to extract: {rem or 'check from page ' + str(done_p + 1) + ' onwards'}
 1. KEEP all already-extracted questions from `qs` (fix any obvious errors if seen on the PDF).
-2. Extract ALL remaining questions and the complete Answer Key from the remaining PDF page(s).
+2. Extract ALL remaining questions and the complete Answer Key from the remaining PDF page(s), using `mineru_content_list` to avoid re-OCR.
 3. Merge everything into ONE complete final JSON covering 1..last_question with NO duplicates.
 """
 
@@ -121,10 +136,10 @@ Return a single valid JSON file (downloadable code block) matching this exact sc
     return f"""You are converting a NEET/JEE PDF + MinerU draft file into a PERFECT, 100% verified Quizzy JSON for:
 Title: {chapter_title}
 Mode: {"Custom Test (/test)" if is_test else "Quizzy Chapter"}
-{resume_block}
+{chunk_block}{resume_block}
 === HOW TO USE THE ATTACHED FILES (2 FILES ONLY) ===
-- You have the original PDF AND this single `.json` file (which contains these `instructions` plus the MinerU draft in `mineru_content_list`, or partial progress in `qs`/`ak`).
-- Use the MinerU text as a speed aid, but ALWAYS verify every single word, equation, table, diagram, option, and Answer Key against the actual PDF pages!
+- You have the original PDF (or chunk PDF) AND this single `.json` file (which contains these `instructions` plus the MinerU draft in `mineru_content_list`, or partial progress in `qs`/`ak` alongside `mineru_content_list`).
+- Use `mineru_content_list` as the primary text source so you do NOT have to re-OCR from scratch — just re-check every single word, equation, table, diagram, option, and Answer Key visually against the attached PDF pages and fix anything MinerU got wrong!
 - Skip running headers/footers, watermarks, page numbers, and trailing Hints/Solutions after the Answer Key (only read Answer Key for `correct`).
 
 === STRICT EXTRACTION RULES ===
@@ -152,6 +167,7 @@ Mode: {"Custom Test (/test)" if is_test else "Quizzy Chapter"}
    - Table Qs (Stem & Option-matrix) & Option-table-last confirmation
    - Options Match (OK / issues)
    - Images/SVGs needed or attached (Q# list)
+   - Corrections made vs MinerU (list Q# + what was fixed: OCR typos, LaTeX, tables, options, topics, answer key, or "None")
 
 Once you give me the JSON, I will upload it straight back to my Telegram bot using `/build` (or just send the `.json` file) to get my final standalone HTML + ZIP!
 """
@@ -167,6 +183,8 @@ def build_partial_progress_payload(
     output_mode: str = "quizzy",
     error_reason: str = "",
     instructions: str | None = None,
+    mineru_content_list: Any = None,
+    mineru_markdown: str | None = None,
 ) -> dict[str, Any]:
     """Serializable checkpoint payload sent to the user whenever extraction stops early."""
     payload: dict[str, Any] = {}
@@ -186,4 +204,8 @@ def build_partial_progress_payload(
             "qs": ordered_qs,
         }
     )
+    if mineru_content_list is not None:
+        payload["mineru_content_list"] = mineru_content_list
+    elif mineru_markdown:
+        payload["mineru_markdown"] = mineru_markdown
     return payload

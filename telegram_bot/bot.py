@@ -1418,10 +1418,14 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             break
 
         if res.get("mode") == "mineru_only":
-            for fp_str in res.get("files_to_send") or []:
-                fp = Path(fp_str)
+            items = res.get("send_items") or [
+                {"path": fp_str, "caption": f"📄 {Path(fp_str).name}"}
+                for fp_str in res.get("files_to_send") or []
+            ]
+            for it in items:
+                fp = Path(it["path"])
                 if fp.is_file():
-                    await _send_doc(app.bot, job.chat_id, fp, f"📄 {fp.name}")
+                    await _send_doc(app.bot, job.chat_id, fp, it["caption"])
             await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary"])
             await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ MinerU Done: {job.file_name}")
             return
@@ -1433,19 +1437,35 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         await _send_doc(app.bot, job.chat_id, html_path, f"🌐 {res['chapter']} — Standalone HTML")
 
         if res.get("partial"):
-            for fp_str in res.get("partial_files") or []:
-                fp = Path(fp_str)
+            p_items = res.get("partial_items") or [
+                {"path": fp_str, "caption": f"🧩 Partial resume file: {Path(fp_str).name}"}
+                for fp_str in res.get("partial_files") or []
+            ]
+            for it in p_items:
+                fp = Path(it["path"])
                 if fp.is_file():
-                    await _send_doc(app.bot, job.chat_id, fp, f"🧩 Partial resume file: {fp.name}")
+                    await _send_doc(app.bot, job.chat_id, fp, it["caption"])
+            rem_count = len(res.get("partial_remaining") or [])
+            if rem_count > 6:
+                resume_hint = (
+                    "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
+                    "• Upload each chunk pair (PDF + matching JSON, which already has the prompt + MinerU draft!) "
+                    "to Gemini chat one chunk at a time, then send the final merged `.json` back with `/build`!"
+                )
+            else:
+                resume_hint = (
+                    "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
+                    "• Upload just 2 files to Gemini chat: your PDF + `*_partial_progress.json` "
+                    "(prompt + already-extracted Qs + full MinerU draft are all inside!), "
+                    "then send the final `.json` back with `/build`!"
+                )
             await app.bot.send_message(
                 chat_id=job.chat_id,
                 text=(
                     f"⚠️ Stopped after page {res.get('partial_last_page')}/{res.get('total_pages')} "
                     f"({res.get('total_questions')} Qs saved).\n"
                     f"Reason: {str(res.get('partial_error') or '')[:300]}\n\n"
-                    "Upload just 2 files to Gemini chat: your PDF + `partial_progress.json` "
-                    "(the resume prompt is already inside the JSON!) to finish "
-                    "the remaining pages for free, then send the final `.json` back with `/build`!"
+                    f"{resume_hint}"
                 ),
             )
 
