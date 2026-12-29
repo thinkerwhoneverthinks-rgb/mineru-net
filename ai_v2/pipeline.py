@@ -2490,4 +2490,297 @@ def run_v4_hybrid_pipeline(
     }
 
 
+def _extract_qs_from_ai_payload(raw_obj: Any, fallback_topic: str) -> tuple[list[dict[str, Any]], dict[int, int]]:
+    """Normalize AI output (Quizzy chapters, Custom Test sections, or compact qs/ak) into (draft_qs, ak_map)."""
+    qs_out: list[dict[str, Any]] = []
+    ak_out: dict[int, int] = {}
+    if not isinstance(raw_obj, dict):
+        return qs_out, ak_out
+
+    raw_ak = raw_obj.get("ak")
+    if isinstance(raw_ak, dict):
+        for k, v in raw_ak.items():
+            if str(k).isdigit() and v in (0, 1, 2, 3):
+                ak_out[int(k)] = int(v)
+
+    def _add_q(q: dict[str, Any], default_t: str) -> None:
+        if not isinstance(q, dict):
+            return
+        try:
+            qn = int(q.get("n") or q.get("originalNumber") or q.get("question_number") or 0)
+        except (TypeError, ValueError):
+            qn = 0
+        if qn <= 0:
+            return
+        opts = list(q.get("o") or q.get("options") or ["", "", "", ""])
+        while len(opts) < 4:
+            opts.append("")
+        corr = q.get("a", q.get("correct"))
+        if corr in (0, 1, 2, 3):
+            ak_out[qn] = int(corr)
+        qs_out.append(
+            {
+                "n": qn,
+                "t": str(q.get("t") or q.get("topic") or q.get("sub_category") or default_t).strip() or fallback_topic,
+                "q": str(q.get("q") or q.get("question") or ""),
+                "o": [str(x) for x in opts[:4]],
+                "a": corr if corr in (0, 1, 2, 3) else ak_out.get(qn),
+                "image_url": q.get("image_url"),
+                "images": q.get("images"),
+                "optionImages": q.get("optionImages"),
+                "explanation": str(q.get("explanation") or ""),
+            }
+        )
+
+    if isinstance(raw_obj.get("chapters"), list):
+        for ch in raw_obj["chapters"]:
+            if not isinstance(ch, dict):
+                continue
+            for tp in ch.get("topics") or []:
+                tname = str(tp.get("topic") or fallback_topic) if isinstance(tp, dict) else fallback_topic
+                for q in (tp.get("questions") or []) if isinstance(tp, dict) else []:
+                    _add_q(q, tname)
+    elif isinstance(raw_obj.get("sections"), list):
+        for sec in raw_obj["sections"]:
+            sname = str(sec.get("name") or fallback_topic) if isinstance(sec, dict) else fallback_topic
+            for q in (sec.get("questions") or []) if isinstance(sec, dict) else []:
+                _add_q(q, sname)
+    elif isinstance(raw_obj.get("qs"), list):
+        for q in raw_obj["qs"]:
+            _add_q(q, fallback_topic)
+    return qs_out, ak_out
+
+
+def run_p5_direct_mineru_ai_pipeline(
+    pdf_path: Path,
+    work_dir: Path,
+    chapter_title: str,
+    on_status: Callable[[str], None] | None = None,
+    output_mode: str = "quizzy",
+    chunk_size: int = 6,
+    provider: str = "auto",
+    api_keys: list[str] | str | None = None,
+    openrouter_api_keys: list[str] | str | None = None,
+    allow_env_keys: bool = True,
+    selected_models: list[str] | None = None,
+    selected_openrouter_models: list[str] | None = None,
+) -> dict[str, Any]:
+    """P5 · Direct (Low-call API):
+    Runs MinerU once, then sends raw MinerU blocks + PDF page PNGs straight to the AI
+    in 6-page chunks (~2-3 calls/PDF). The AI writes the full JSON directly with NO Python
+    draft JSON, NO rebox calls, NO SVG calls, and NO extra verify calls."""
+    t0 = time.time()
+    load_dotenv_light(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    pdf_path = pdf_path.resolve()
+    slug = slugify(chapter_title)
+    ocr_root = work_dir / "p5_ocr"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    ocr_dir = ocr_root / pdf_path.stem
+
+    emit(f"⏳ [P5 Direct] Running MinerU on `{pdf_path.name}`...")
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"MinerU failed with exit code {proc.returncode}")
+
+    raw_cl, raw_md = _load_mineru_data(ocr_dir)
+    mineru_ak = parse_answer_key_from_mineru(ocr_dir) if ocr_dir.is_dir() else {}
+
+    router = create_router(
+        provider=provider,
+        pace_seconds=float(os.environ.get("AI_V2_PACE_SECONDS", "3")),
+        on_status=emit,
+        api_keys=api_keys,
+        openrouter_api_keys=openrouter_api_keys,
+        allow_env_keys=allow_env_keys,
+        selected_models=selected_models,
+        selected_openrouter_models=selected_openrouter_models,
+    )
+    if not router.has_any_provider():
+        raise RuntimeError(
+            "No AI API key available for P5 Direct! Set Gemini (/apikey) or OpenRouter (/orkey), or use P4 MinerU / Chat mode."
+        )
+
+    with fitz.open(pdf_path) as _doc:
+        total_pages = len(_doc)
+    all_pages = list(range(1, max(total_pages, 1) + 1))
+    groups = [all_pages[i : i + chunk_size] for i in range(0, len(all_pages), chunk_size)]
+
+    by_q: dict[int, dict[str, Any]] = {}
+    ak_map: dict[int, int] = dict(mineru_ak)
+    png_dir = work_dir / "_p5_pngs"
+    png_dir.mkdir(parents=True, exist_ok=True)
+    failed_note = ""
+
+    for idx, pages in enumerate(groups, start=1):
+        label = _format_page_range_label(pages)
+        chunk_info = {
+            "chunk_index": idx,
+            "total_chunks": len(groups),
+            "page_range": label,
+            "total_pages": total_pages,
+        }
+        filtered_cl = _filter_mineru_for_pages(raw_cl, pages)
+        mineru_ctx = (
+            json.dumps(filtered_cl, ensure_ascii=False)
+            if filtered_cl is not None
+            else (raw_md or "")
+        )
+        prompt_txt = (
+            build_ai_chat_prompt(
+                chapter_title=chapter_title,
+                output_mode=output_mode,
+                chunk_info=chunk_info,
+            )
+            + "\n\n=== RAW MINERU OUTPUT FOR THESE PAGES ===\n"
+            + mineru_ctx[:60000]
+        )
+        png_paths: list[Path] = []
+        try:
+            with fitz.open(pdf_path) as _doc:
+                for p1 in pages:
+                    if 1 <= p1 <= len(_doc):
+                        out_png = png_dir / f"c{idx}_p{p1}.png"
+                        _doc[p1 - 1].get_pixmap(dpi=130).save(str(out_png))
+                        png_paths.append(out_png)
+            emit(f"⚡ [P5 Direct] AI writing JSON for chunk {idx}/{len(groups)} (pages {label})...")
+            raw_resp = router.generate_json(
+                prompt_txt,
+                png_paths,
+                tier="fast",
+                label=f"p5_direct_c{idx}",
+                max_tokens=16384,
+            )
+            c_qs, c_ak = _extract_qs_from_ai_payload(raw_resp, chapter_title)
+            for q in c_qs:
+                by_q[int(q["n"])] = q
+            for k, v in c_ak.items():
+                ak_map[int(k)] = int(v)
+            emit(f"✅ [P5 Direct] Chunk {idx}/{len(groups)} done (+{len(c_qs)} Qs).")
+        except Exception as exc:
+            failed_note = f"Stopped at chunk {idx}/{len(groups)}: {str(exc)[:180]}"
+            emit(f"⚠️ [P5 Direct] {failed_note} — saving {len(by_q)} completed Q(s).")
+            break
+        finally:
+            for pp in png_paths:
+                try:
+                    pp.unlink()
+                except OSError:
+                    pass
+
+    shutil.rmtree(png_dir, ignore_errors=True)
+    if not by_q:
+        raise RuntimeError(f"P5 Direct produced 0 questions. {failed_note}")
+
+    ordered_qs = [by_q[k] for k in sorted(by_q.keys())]
+    out_dir = work_dir / "quizzy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    imgs_src = ocr_dir / "images"
+    if imgs_src.is_dir():
+        out_imgs = out_dir / "images"
+        out_imgs.mkdir(parents=True, exist_ok=True)
+        for img_f in sorted(imgs_src.iterdir()):
+            if img_f.is_file():
+                shutil.copy2(img_f, out_imgs / img_f.name)
+
+    quizzy_json = draft_to_quizzy_json(ordered_qs, ak_map, chapter_title)
+    out_json_p = out_dir / f"{slug}.json"
+    out_html_p = out_dir / f"{slug}.html"
+    if (output_mode or "").lower() == "test":
+        final_obj = quizzy_json_to_custom_test_data(quizzy_json, test_name=chapter_title)
+        out_json_p.write_text(json.dumps(final_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_custom_test_html(final_obj, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    else:
+        out_json_p.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_question_cafe_html(quizzy_json, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    zip_path = _build_zip(out_dir, slug)
+
+    all_qnums = [int(q["n"]) for q in ordered_qs]
+    missing_q = sorted(set(range(1, max(all_qnums) + 1)) - set(all_qnums)) if all_qnums else []
+    missing_ak = [int(q["n"]) for q in ordered_qs if q["n"] not in ak_map]
+    topics = collect_topics(ordered_qs)
+    checks, st_t, opt_t = _run_local_quality_checks(
+        quizzy_json,
+        out_dir,
+        {
+            "options_match": "OK",
+            "images_right_place": "OK",
+            "required_media_present": "OK",
+            "no_misplaced_images": "OK",
+            "tables_ok": "OK",
+            "opt_table_last": "OK",
+        },
+    )
+    svg_qs = sorted(
+        int(q["n"])
+        for q in ordered_qs
+        if any(str(x or "").startswith("data:image/svg+xml") for x in ([q.get("image_url")] + list(q.get("images") or [])))
+    )
+    crop_qs = sorted(
+        int(q["n"])
+        for q in ordered_qs
+        if any(str(x or "").strip() and not str(x or "").startswith("data:image/svg+xml") for x in ([q.get("image_url")] + list(q.get("images") or [])))
+    )
+    usage_line = f"P5 Direct ({len(groups)} chunk(s)) · {router.format_usage_line()}" + (f" | ⚠️ {failed_note}" if failed_note else "")
+    summary_html = _build_rich_table_html(
+        chapter_title=chapter_title,
+        elapsed_text=_format_elapsed(time.time() - t0),
+        total_q=len(ordered_qs),
+        missing_qs=missing_q,
+        missing_ak=missing_ak,
+        topic_count=len(topics),
+        svg_qnums=svg_qs,
+        crop_qnums=crop_qs,
+        table_qnums=st_t,
+        opt_table_qnums=opt_t,
+        checks=checks,
+        usage_line=usage_line,
+    )
+    elapsed_s = time.time() - t0
+    return {
+        "ok": True,
+        "mode": "p5_direct",
+        "partial": bool(failed_note),
+        "output_mode": output_mode,
+        "chapter": chapter_title,
+        "slug": slug,
+        "html_path": str(out_html_p),
+        "json_path": str(out_json_p),
+        "zip_path": str(zip_path),
+        "total_questions": len(ordered_qs),
+        "partial_error": failed_note,
+        "elapsed_seconds": round(elapsed_s, 1),
+        "elapsed_text": _format_elapsed(elapsed_s),
+        "compact_summary_html": summary_html,
+        "compact_summary": f"⚡ P5 Direct Done: {chapter_title} ({len(ordered_qs)} Qs · {len(topics)} topics · {router.format_usage_line()})",
+    }
+
+
+
 

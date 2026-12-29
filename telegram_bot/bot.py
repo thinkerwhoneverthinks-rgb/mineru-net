@@ -463,7 +463,8 @@ def _control_panel_text(chat_id: int, has_gem: bool, has_or: bool, quota_today: 
         "p2": "P2 · Check (Draft + 3k Boxes)",
         "p3": f"P3 · Allen ({STATE.get_allen_mode(chat_id) or 'new_allen'} · {STATE.get_allen_dpi(chat_id)} DPI)",
         "p4": "P4 · MinerU Export (0 AI)",
-        "p5": "P5 · Full AI (Legacy, high quota)",
+        "p5": "P5 · Direct (Raw MinerU + PDF → JSON)",
+        "p6": "P6 · Full AI (Legacy, high quota)",
     }
     prov_label = {
         "auto": "Auto (Gemini → OR :free)",
@@ -513,7 +514,7 @@ def _control_panel_keyboard(chat_id: int, has_gem: bool, has_or: bool) -> Inline
     return InlineKeyboardMarkup([
         [_p("auto", "Auto"), _p("gemini", "Gemini"), _p("openrouter", "OR :free"), _p("chat", "Chat")],
         [_pl("p1", "P1 Hybrid"), _pl("p2", "P2 Check"), _pl("p3", "P3 Allen")],
-        [_pl("p4", "P4 MinerU"), _pl("p5", "P5 Full AI")],
+        [_pl("p4", "P4 MinerU"), _pl("p5", "P5 Direct"), _pl("p6", "P6 Full AI")],
         [
             InlineKeyboardButton(f"{'✅ ' if out == 'quizzy' else ''}📚 Chapter", callback_data="pan:out:quizzy"),
             InlineKeyboardButton(f"{'✅ ' if out == 'test' else ''}🧪 Test", callback_data="pan:out:test"),
@@ -645,7 +646,10 @@ async def _send_rich_help(target_msg: Any) -> None:
         "<blockquote expandable><b>P4 · MinerU Export (0 AI calls)</b>\n"
         "Runs only MinerU and sends 1 bundle ZIP (keep for <code>/build</code>) + JSON with embedded prompt "
         "(6-page PDF+JSON pairs if &gt; 6 pages).</blockquote>\n"
-        "<blockquote expandable><b>P5 · Full AI (Legacy · High Quota)</b>\n"
+        "<blockquote expandable><b>P5 · Direct (Raw MinerU + PDF → Full JSON · ~2–3 calls)</b>\n"
+        "Runs MinerU once, then sends raw MinerU blocks + PDF page PNGs in 6-page chunks straight to the AI "
+        "so the AI writes the complete JSON directly (no Python draft, no rebox/verify loops).</blockquote>\n"
+        "<blockquote expandable><b>P6 · Full AI (Legacy · High Quota)</b>\n"
         "Original end-to-end AI pipeline (~12–30+ API calls/PDF). Resumes from the <b>exact stopped page</b> when switching models/providers — never restarts from page 1! "
         "Only saves partial progress if all providers exhaust.</blockquote>\n\n"
         "<i>Tip: Sending a final <code>.json</code> back anytime builds standalone HTML immediately (0 AI calls).</i>",
@@ -2187,10 +2191,12 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         job_mode = "v3"
     elif STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
         job_mode = "mnet"
+    elif _active_pipeline_id(chat_id) == "p5" or raw_caption.lower() in ("p5", "direct"):
+        job_mode = "p5"
     else:
         job_mode = "ai"
 
-    if job_mode == "ai":
+    if job_mode in ("ai", "p5"):
         pinned_keys, _enc, _q, _m, _pin = await _load_pin_state(context.bot, chat_id)
         has_env_access = _is_owner(user_id) and bool(_env_gemini_keys())
         has_or_access = bool(STATE.get_or_keys(chat_id) or _env_openrouter_keys())
@@ -2647,37 +2653,47 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         await _send_doc(app.bot, job.chat_id, html_path, f"🌐 {res['chapter']} — Standalone HTML")
 
         if res.get("partial"):
-            p_items = res.get("partial_items") or [
-                {"path": fp_str, "caption": f"🧩 Partial resume file: {Path(fp_str).name}"}
-                for fp_str in res.get("partial_files") or []
-            ]
-            for it in p_items:
-                fp = Path(it["path"])
-                if fp.is_file():
-                    await _send_doc(app.bot, job.chat_id, fp, it["caption"])
-            rem_count = len(res.get("partial_remaining") or [])
-            if rem_count > 6:
-                resume_hint = (
-                    "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
-                    "• Upload each chunk pair (PDF + matching JSON, which already has the prompt + MinerU draft!) "
-                    "to Gemini chat one chunk at a time, then send the final merged `.json` back with `/build`!"
+            if res.get("mode") == "p5_direct":
+                await app.bot.send_message(
+                    chat_id=job.chat_id,
+                    text=(
+                        f"⚠️ P5 Direct stopped partway ({res.get('total_questions', 0)} Qs saved).\n"
+                        f"Reason: {str(res.get('partial_error') or '')[:300]}\n\n"
+                        "• Fix your key / switch model in /models or /keys, then re-run P5 or finish in P2 Check."
+                    ),
                 )
             else:
-                resume_hint = (
-                    "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
-                    "• Upload just 2 files to Gemini chat: your PDF + `*_partial_progress.json` "
-                    "(prompt + already-extracted Qs + full MinerU draft are all inside!), "
-                    "then send the final `.json` back with `/build`!"
+                p_items = res.get("partial_items") or [
+                    {"path": fp_str, "caption": f"🧩 Partial resume file: {Path(fp_str).name}"}
+                    for fp_str in res.get("partial_files") or []
+                ]
+                for it in p_items:
+                    fp = Path(it["path"])
+                    if fp.is_file():
+                        await _send_doc(app.bot, job.chat_id, fp, it["caption"])
+                rem_count = len(res.get("partial_remaining") or [])
+                if rem_count > 6:
+                    resume_hint = (
+                        "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
+                        "• Upload each chunk pair (PDF + matching JSON, which already has the prompt + MinerU draft!) "
+                        "to Gemini chat one chunk at a time, then send the final merged `.json` back with `/build`!"
+                    )
+                else:
+                    resume_hint = (
+                        "• Keep `*_mineru_bundle.zip` for `/build` later (do NOT upload it to Gemini).\n"
+                        "• Upload just 2 files to Gemini chat: your PDF + `*_partial_progress.json` "
+                        "(prompt + already-extracted Qs + full MinerU draft are all inside!), "
+                        "then send the final `.json` back with `/build`!"
+                    )
+                await app.bot.send_message(
+                    chat_id=job.chat_id,
+                    text=(
+                        f"⚠️ Stopped after page {res.get('partial_last_page')}/{res.get('total_pages')} "
+                        f"({res.get('total_questions')} Qs saved).\n"
+                        f"Reason: {str(res.get('partial_error') or '')[:300]}\n\n"
+                        f"{resume_hint}"
+                    ),
                 )
-            await app.bot.send_message(
-                chat_id=job.chat_id,
-                text=(
-                    f"⚠️ Stopped after page {res.get('partial_last_page')}/{res.get('total_pages')} "
-                    f"({res.get('total_questions')} Qs saved).\n"
-                    f"Reason: {str(res.get('partial_error') or '')[:300]}\n\n"
-                    f"{resume_hint}"
-                ),
-            )
 
         if res.get("compact_summary_html"):
             await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary_html"], parse_mode="HTML")
@@ -2694,7 +2710,7 @@ async def _run_job(app: Application, job: PdfJob) -> None:
         except Exception:
             pass
     finally:
-        if job.mode == "ai" and quota_file.is_file():
+        if job.mode in ("ai", "p5") and quota_file.is_file():
             try:
                 updated_q = normalize_quota_state(json.loads(quota_file.read_text(encoding="utf-8")))
                 if updated_q != initial_quota or q_pin is None:

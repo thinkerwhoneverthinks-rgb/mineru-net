@@ -19,6 +19,7 @@ from ai_v2.pipeline import (
     run_ai_v2_pipeline,
     run_allen_mode_pipeline,
     run_mineru_only_pipeline,
+    run_p5_direct_mineru_ai_pipeline,
     run_v3_mineru_draft_pipeline,
     run_v4_hybrid_pipeline,
 )
@@ -52,7 +53,7 @@ def main() -> int:
     parser.add_argument("--chapter", default=None, help="Optional chapter title override.")
     parser.add_argument("--cropper", default="none", choices=["none", "old_allen", "new_allen"], help="Optional Allen full-cropper for >1 real-image Qs.")
     parser.add_argument("--quota-file", default=None, help="Optional JSON file for persistent daily Gemini quota state.")
-    parser.add_argument("--mode", default="ai", choices=["ai", "mnet", "v3", "v4", "allen", "build"], help="Pipeline mode.")
+    parser.add_argument("--mode", default="ai", choices=["ai", "mnet", "v3", "v4", "p5", "allen", "build"], help="Pipeline mode.")
     parser.add_argument("--output-mode", default="quizzy", choices=["quizzy", "test"], help="Output HTML type: quizzy or custom test.")
     parser.add_argument("--models", default="", help="Optional comma-separated Gemini model priority list.")
     parser.add_argument("--images-zip", default=None, help="Optional MinerU images zip to embed in /build mode.")
@@ -82,6 +83,20 @@ def main() -> int:
                 chapter_title=chapter_title,
                 on_status=lambda m: _emit_status(status_p, m),
                 output_mode=args.output_mode,
+            )
+        elif args.mode == "p5":
+            res = run_p5_direct_mineru_ai_pipeline(
+                pdf_path=pdf_p,
+                work_dir=Path(args.work_dir),
+                chapter_title=chapter_title,
+                on_status=lambda m: _emit_status(status_p, m),
+                output_mode=args.output_mode,
+                provider=args.provider,
+                api_keys=user_api_keys or None,
+                openrouter_api_keys=user_or_keys or None,
+                allow_env_keys=allow_env_keys,
+                selected_models=selected_models or None,
+                selected_openrouter_models=selected_or_models or None,
             )
         elif args.mode == "v3":
             res = run_v3_mineru_draft_pipeline(
