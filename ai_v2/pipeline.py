@@ -1604,10 +1604,17 @@ def run_v3_mineru_draft_pipeline(
     on_status: Callable[[str], None] | None = None,
     output_mode: str = "quizzy",
     chunk_size: int = 6,
+    use_api: bool = False,
+    provider: str = "auto",
+    api_keys: list[str] | str | None = None,
+    openrouter_api_keys: list[str] | str | None = None,
+    allow_env_keys: bool = True,
+    selected_models: list[str] | None = None,
+    selected_openrouter_models: list[str] | None = None,
 ) -> dict[str, Any]:
-    """v3 (Gemini Check): run MinerU -> Python draft JSON (0 AI calls) ->
-    export 1 bundle ZIP + draft JSON (or 6-page PDF+JSON chunk pairs) with the
-    v3 proofreader prompt already embedded inside."""
+    """P2 / v3 (Check): run MinerU -> Python draft JSON (0 AI calls) ->
+    either auto-run 6-page patch-diff API checks (`use_api=True`, ~2-3 calls/PDF)
+    or export 1 bundle ZIP + sequential 6-page PDF+JSON pairs for Chat mode."""
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
     os.environ.setdefault("SKIP_RAPIDOCR", "1")
@@ -1668,6 +1675,141 @@ def run_v3_mineru_draft_pipeline(
         output_mode=output_mode,
     )
     full_draft_p.write_text(json.dumps(full_draft_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # P2 API mode: run 1 compact patch-diff API call per 6-page chunk (~2-3 calls/PDF)
+    if use_api:
+        router = create_router(
+            provider=provider,
+            pace_seconds=float(os.environ.get("AI_V2_PACE_SECONDS", "3")),
+            on_status=emit,
+            api_keys=api_keys,
+            openrouter_api_keys=openrouter_api_keys,
+            allow_env_keys=allow_env_keys,
+            selected_models=selected_models,
+            selected_openrouter_models=selected_openrouter_models,
+        )
+        if router.has_any_provider():
+            total_pages_api = 0
+            try:
+                with fitz.open(pdf_path) as _doc:
+                    total_pages_api = len(_doc)
+            except Exception:
+                total_pages_api = 0
+            all_pages = list(range(1, max(total_pages_api, 1) + 1))
+            groups = [all_pages[i : i + chunk_size] for i in range(0, len(all_pages), chunk_size)]
+            collected_patches: list[dict[str, Any]] = []
+            api_png_dir = work_dir / "_p2_api_pngs"
+            api_png_dir.mkdir(parents=True, exist_ok=True)
+            failed_from_idx: int | None = None
+            failed_err = ""
+
+            for idx, pages in enumerate(groups, start=1):
+                label = _format_page_range_label(pages)
+                page_set = set(pages)
+                chunk_qs = [q for q in draft_qs if int(q.get("page") or 0) in page_set] or (
+                    draft_qs if len(groups) == 1 else []
+                )
+                chunk_topics = collect_topics(chunk_qs) or all_topics
+                chunk_info = {
+                    "chunk_index": idx,
+                    "total_chunks": len(groups),
+                    "page_range": label,
+                    "total_pages": total_pages_api,
+                }
+                chunk_ak = {k: v for k, v in ak_map.items() if any(int(q.get("n") or 0) == k for q in chunk_qs)}
+                draft_snippet = build_draft_payload(
+                    chapter_title=chapter_title,
+                    qs=chunk_qs,
+                    ak_map=chunk_ak or ak_map,
+                    instructions="",
+                    output_mode=output_mode,
+                    chunk_info=chunk_info,
+                )
+                prompt_txt = (
+                    build_v3_check_prompt(
+                        chapter_title=chapter_title,
+                        output_mode=output_mode,
+                        chunk_info=chunk_info,
+                        topic_count=len(chunk_topics),
+                        topics=chunk_topics,
+                    )
+                    + "\n\n=== DRAFT JSON TO CHECK ===\n"
+                    + json.dumps(draft_snippet, ensure_ascii=False)
+                )
+                png_paths: list[Path] = []
+                try:
+                    with fitz.open(pdf_path) as _doc:
+                        for p1 in pages:
+                            if 1 <= p1 <= len(_doc):
+                                out_png = api_png_dir / f"c{idx}_p{p1}.png"
+                                _doc[p1 - 1].get_pixmap(dpi=130).save(str(out_png))
+                                png_paths.append(out_png)
+                    emit(f"🤖 [P2 API] Checking chunk {idx}/{len(groups)} (pages {label}, {len(chunk_qs)} Qs)...")
+                    raw_resp = router.generate_json(
+                        prompt_txt,
+                        png_paths,
+                        tier="fast",
+                        label=f"p2_check_c{idx}",
+                        max_tokens=8192,
+                    )
+                    chunk_patches = raw_resp.get("patches") if isinstance(raw_resp, dict) else []
+                    if isinstance(chunk_patches, list):
+                        collected_patches.extend(chunk_patches)
+                        emit(f"✅ [P2 API] Chunk {idx}/{len(groups)} done (+{len(chunk_patches)} patches).")
+                except Exception as exc:
+                    failed_from_idx = idx
+                    failed_err = str(exc)[:220]
+                    emit(f"⚠️ [P2 API] Chunk {idx}/{len(groups)} stopped ({failed_err}); keeping earlier patches for Chat fallback.")
+                    break
+                finally:
+                    for pp in png_paths:
+                        try:
+                            pp.unlink()
+                        except OSError:
+                            pass
+
+            shutil.rmtree(api_png_dir, ignore_errors=True)
+            if failed_from_idx is None:
+                # All chunks checked via API! Build final HTML + ZIP immediately.
+                emit(f"🛠 [P2 API] Applying {len(collected_patches)} patch(es) and building final HTML...")
+                build_res = apply_v3_patches_pipeline(
+                    draft_json_path=full_draft_p,
+                    patches=collected_patches,
+                    work_dir=work_dir,
+                    chapter_title=chapter_title,
+                    output_mode=output_mode,
+                    images_zip_path=bundle_zip_p if has_bundle else None,
+                )
+                build_res["mode"] = "v3_api_done"
+                build_res["usage_line"] = router.format_usage_line()
+                build_res["compact_summary"] = (
+                    f"✅ P2 API Done: {chapter_title} ({build_res.get('audit', {}).get('applied_count', 0)} fixes applied · "
+                    f"{router.format_usage_line()})"
+                )
+                return build_res
+
+            # Partial API success: apply patches already completed, then fall through to Chat mode
+            if collected_patches:
+                upd_qs, upd_ak, _aud = apply_v3_patches(draft_qs, collected_patches, ak_map=ak_map)
+                draft_qs = upd_qs
+                ak_map = upd_ak
+                all_topics = collect_topics(draft_qs)
+                full_draft_payload = build_draft_payload(
+                    chapter_title=chapter_title,
+                    qs=draft_qs,
+                    ak_map=ak_map,
+                    instructions="",
+                    output_mode=output_mode,
+                )
+                full_draft_p.write_text(json.dumps(full_draft_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            api_fallback_note = (
+                f"⚠️ P2 API stopped at chunk {failed_from_idx}/{len(groups)} ({failed_err}).\n"
+                f"Kept {len(collected_patches)} patch(es) from earlier chunk(s) — finish remaining chunk(s) in Chat mode!"
+            )
+        else:
+            api_fallback_note = "ℹ️ No API key set — running P2 in Chat mode."
+    else:
+        api_fallback_note = ""
 
     send_items: list[dict[str, str]] = []
     if has_bundle:
@@ -1787,6 +1929,8 @@ def run_v3_mineru_draft_pipeline(
             "3. Tap 🚀 Build Now when finished!"
         )
 
+    if api_fallback_note:
+        summary_msg = api_fallback_note + "\n\n" + summary_msg
     elapsed_s = time.time() - t0
     return {
         "ok": True,

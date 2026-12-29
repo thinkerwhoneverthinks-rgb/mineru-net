@@ -2347,6 +2347,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             cmd.extend(["--models", ",".join(selected_models)])
         raw_prov = STATE.get_provider(job.chat_id)
         cmd.extend(["--provider", raw_prov if raw_prov in ("auto", "gemini", "openrouter") else "auto"])
+        if job.mode == "v3" and raw_prov != "chat":
+            cmd.append("--use-api")
         sel_or_models = STATE.get_or_models(job.chat_id)
         if sel_or_models:
             cmd.extend(["--or-models", ",".join(sel_or_models)])
@@ -2469,6 +2471,24 @@ async def _run_job(app: Application, job: PdfJob) -> None:
                     text=f"⚠️ Flagged Q#s to spot-check ({len(flagged)}): {', '.join(f'Q{q}' for q in flagged[:40])}",
                 )
             await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ /v4 Hybrid Done: {job.file_name}")
+            return
+
+        if res.get("mode") == "v3_api_done":
+            await _send_doc(app.bot, job.chat_id, Path(res["zip_path"]), f"📦 {res['chapter']} — P2 API ZIP")
+            await _send_doc(app.bot, job.chat_id, Path(res["html_path"]), f"🌐 {res['chapter']} — P2 API HTML")
+            if res.get("compact_summary_html"):
+                await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary_html"], parse_mode="HTML")
+            else:
+                await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary"])
+            audit = res.get("audit") or {}
+            skipped = audit.get("skipped") or []
+            if skipped:
+                warn_lines = "\n".join(f"• {s}" for s in skipped[:25])
+                await app.bot.send_message(
+                    chat_id=job.chat_id,
+                    text=f"⚠️ {len(skipped)} patch(es) skipped (please spot-check):\n{warn_lines}",
+                )
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ P2 API Done: {job.file_name}")
             return
 
         if res.get("mode") == "v3_draft":

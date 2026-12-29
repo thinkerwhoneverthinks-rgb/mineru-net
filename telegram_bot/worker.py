@@ -61,6 +61,7 @@ def main() -> int:
     parser.add_argument("--crop-dpi", type=int, default=200, help="Crop DPI for /allen mode (default: 200).")
     parser.add_argument("--provider", default="auto", choices=["auto", "gemini", "openrouter"], help="AI provider: auto (Gemini -> OpenRouter :free), gemini, or openrouter.")
     parser.add_argument("--or-models", default="", help="Optional comma-separated OpenRouter :free model list.")
+    parser.add_argument("--use-api", action="store_true", help="Enable API patch-check mode for P2 (v3).")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -89,6 +90,13 @@ def main() -> int:
                 chapter_title=chapter_title,
                 on_status=lambda m: _emit_status(status_p, m),
                 output_mode=args.output_mode,
+                use_api=bool(args.use_api),
+                provider=args.provider,
+                api_keys=user_api_keys or None,
+                openrouter_api_keys=user_or_keys or None,
+                allow_env_keys=allow_env_keys,
+                selected_models=selected_models or None,
+                selected_openrouter_models=selected_or_models or None,
             )
         elif args.mode == "v4":
             res = run_v4_hybrid_pipeline(
