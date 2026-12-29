@@ -409,94 +409,254 @@ def _models_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _is_authorized(update):
+def _has_any_api_key(chat_id: int, uid: int | None, pinned_gem_keys: list[str]) -> tuple[bool, bool]:
+    has_gem = bool(pinned_gem_keys or (_is_owner(uid) and _env_gemini_keys()))
+    has_or = bool(STATE.get_or_keys(chat_id) or _env_openrouter_keys())
+    return has_gem, has_or
+
+
+def _active_pipeline_id(chat_id: int) -> str:
+    if STATE.get_allen_mode(chat_id):
+        return "p3"
+    if STATE.is_v3_mode(chat_id):
+        return "p2"
+    if STATE.is_mnet_mode(chat_id):
+        return "p4"
+    if STATE.is_v4_mode(chat_id):
+        return "p1"
+    return getattr(STATE, "user_pipeline_choice", {}).get(chat_id, "p1")
+
+
+def _apply_pipeline_choice(chat_id: int, pid: str) -> None:
+    if not hasattr(STATE, "user_pipeline_choice"):
+        STATE.user_pipeline_choice = {}
+    STATE.user_pipeline_choice[chat_id] = pid
+    STATE.user_v4_mode[chat_id] = False
+    STATE.user_v3_mode[chat_id] = False
+    STATE.user_mnet_mode[chat_id] = False
+    STATE.user_allen_mode[chat_id] = None
+    if pid == "p1":
+        STATE.user_v4_mode[chat_id] = True
+    elif pid == "p2":
+        STATE.user_v3_mode[chat_id] = True
+    elif pid == "p3":
+        STATE.user_allen_mode[chat_id] = "new_allen"
+    elif pid == "p4":
+        STATE.user_mnet_mode[chat_id] = True
+
+
+def _effective_mode(chat_id: int, has_gem: bool, has_or: bool) -> str:
+    prov = STATE.get_provider(chat_id)
+    if prov == "chat" or (not has_gem and not has_or):
+        return "chat"
+    return "api"
+
+
+def _control_panel_text(chat_id: int, has_gem: bool, has_or: bool, quota_today: int) -> str:
+    prov = STATE.get_provider(chat_id)
+    pid = _active_pipeline_id(chat_id)
+    mode = _effective_mode(chat_id, has_gem, has_or)
+    out = STATE.get_output_mode(chat_id)
+
+    p_labels = {
+        "p1": "P1 · Hybrid (PyMuPDF + MinerU)",
+        "p2": "P2 · Check (Draft + 3k Boxes)",
+        "p3": f"P3 · Allen ({STATE.get_allen_mode(chat_id) or 'new_allen'} · {STATE.get_allen_dpi(chat_id)} DPI)",
+        "p4": "P4 · MinerU Export (0 AI)",
+        "p5": "P5 · Full AI (Legacy, high quota)",
+    }
+    prov_label = {
+        "auto": "Auto (Gemini → OR :free)",
+        "gemini": "Gemini Only",
+        "openrouter": "OpenRouter :free Only",
+        "chat": "Chat Mode (No API key)",
+    }.get(prov if (has_gem or has_or) else "chat", "Chat Mode")
+
+    gem_badge = "✅" if has_gem else "❌"
+    or_badge = "✅" if has_or else "❌"
+    mode_badge = "🤖 API" if mode == "api" else "💬 Chat"
+    out_badge = "🧪 Custom Test" if out == "test" else "📚 Chapter HTML"
+
+    no_key_hint = ""
+    if mode == "chat" and not (has_gem or has_or):
+        no_key_hint = (
+            "\n<blockquote expandable>💡 <b>No API key set — Chat Mode active</b>\n"
+            "Send any PDF and the bot gives you a ready <b>PDF + JSON</b> pair (prompt already inside!). "
+            "Upload both to Gemini/ChatGPT, then paste the 3k-char boxes back here.\n"
+            "Want auto API mode? Tap <b>🔑 Keys</b> below!</blockquote>"
+        )
+
+    return (
+        "<b>⚙️ Minerunet Control Panel</b>\n"
+        "<blockquote>"
+        f"<b>Provider:</b> <code>{prov_label}</code>\n"
+        f"<b>Pipeline:</b> <code>{p_labels.get(pid, 'P1 · Hybrid')}</code>\n"
+        f"<b>Mode:</b> {mode_badge}  ·  <b>Output:</b> {out_badge}\n"
+        f"<b>Keys:</b> Gemini {gem_badge}  |  OpenRouter {or_badge}  |  Today: <code>{quota_today}</code>"
+        "</blockquote>"
+        f"{no_key_hint}\n"
+        "Tap buttons below to configure, then just <b>send any PDF</b>!"
+    )
+
+
+def _control_panel_keyboard(chat_id: int, has_gem: bool, has_or: bool) -> InlineKeyboardMarkup:
+    prov = STATE.get_provider(chat_id) if (has_gem or has_or) else "chat"
+    pid = _active_pipeline_id(chat_id)
+    out = STATE.get_output_mode(chat_id)
+
+    def _p(key: str, txt: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(f"{'✅ ' if prov == key else ''}{txt}", callback_data=f"pan:prov:{key}")
+
+    def _pl(key: str, txt: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(f"{'✅ ' if pid == key else ''}{txt}", callback_data=f"pan:pipe:{key}")
+
+    return InlineKeyboardMarkup([
+        [_p("auto", "Auto"), _p("gemini", "Gemini"), _p("openrouter", "OR :free"), _p("chat", "Chat")],
+        [_pl("p1", "P1 Hybrid"), _pl("p2", "P2 Check"), _pl("p3", "P3 Allen")],
+        [_pl("p4", "P4 MinerU"), _pl("p5", "P5 Full AI")],
+        [
+            InlineKeyboardButton(f"{'✅ ' if out == 'quizzy' else ''}📚 Chapter", callback_data="pan:out:quizzy"),
+            InlineKeyboardButton(f"{'✅ ' if out == 'test' else ''}🧪 Test", callback_data="pan:out:test"),
+        ],
+        [
+            InlineKeyboardButton("🔑 Keys", callback_data="pan:keys"),
+            InlineKeyboardButton("🤖 Models", callback_data="pan:models"),
+            InlineKeyboardButton("❓ Help", callback_data="pan:help"),
+        ],
+    ])
+
+
+async def handle_panel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+    chat_id = query.message.chat_id if query.message else 0
+    uid = update.effective_user.id if update.effective_user else None
+    parts = query.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    val = parts[2] if len(parts) > 2 else ""
+
+    if action == "prov":
+        STATE.user_provider[chat_id] = val
+    elif action == "pipe":
+        _apply_pipeline_choice(chat_id, val)
+    elif action == "out":
+        STATE.user_output_mode[chat_id] = val
+    elif action == "keys":
+        await query.message.reply_text(
+            "<b>🔑 Manage API Keys</b>\n"
+            "<blockquote>"
+            "• <b>Gemini:</b> <code>/apikey AIza...</code>\n"
+            "• <b>OpenRouter (:free):</b> <code>/orkey sk-or-...</code>\n"
+            "• <b>Clear:</b> <code>/apikey clear</code> or <code>/orkey clear</code>"
+            "</blockquote>\n"
+            "Your key message is <b>deleted immediately</b> for security.",
+            parse_mode="HTML",
+        )
+        return
+    elif action == "models":
+        await query.message.reply_text(
+            "🤖 <b>AI Provider &amp; Free Model Switcher</b>\n"
+            "Strictly <code>:free</code> OpenRouter vision models only.",
+            parse_mode="HTML",
+            reply_markup=_provider_keyboard(chat_id),
+        )
+        return
+    elif action == "help":
+        await _send_rich_help(query.message)
+        return
+
+    pinned_keys, _enc, quota_state, _sm, _pin = await _load_pin_state(context.bot, chat_id)
+    has_gem, has_or = _has_any_api_key(chat_id, uid, pinned_keys)
+    norm_q = normalize_quota_state(quota_state)
+    total_today = sum(norm_q["c"].values())
+    try:
+        await query.edit_message_text(
+            _control_panel_text(chat_id, has_gem, has_or, total_today),
+            parse_mode="HTML",
+            reply_markup=_control_panel_keyboard(chat_id, has_gem, has_or),
+        )
+    except Exception:
+        pass
+
+
+async def cmd_keys(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
         return
     chat_id = update.effective_chat.id
     uid = update.effective_user.id if update.effective_user else None
-    cur_crop = STATE.get_cropper(chat_id)
-    cur_out = "Custom Test (/test)" if STATE.get_output_mode(chat_id) == "test" else "Quizzy Chapter"
-    if STATE.get_allen_mode(chat_id):
-        cur_mnet = f"Allen Crop+MinerU (/allen · {STATE.get_allen_mode(chat_id)})"
-    elif STATE.is_v4_mode(chat_id):
-        cur_mnet = "v4 Hybrid (/v4)"
-    elif STATE.is_v3_mode(chat_id):
-        cur_mnet = "v3 Gemini Check (/v3)"
-    elif STATE.is_mnet_mode(chat_id):
-        cur_mnet = "MinerU Only (/mnet)"
-    else:
-        cur_mnet = "Full AI + MinerU"
-    pinned_keys, _enc, quota_state, sel_models, _pin = await _load_pin_state(context.bot, chat_id)
-    if pinned_keys:
-        key_status = f"Pinned ({len(pinned_keys)} key{'s' if len(pinned_keys) != 1 else ''})"
-    elif _is_owner(uid) and _env_gemini_keys():
-        key_status = f"Owner env ({len(_env_gemini_keys())} key{'s' if len(_env_gemini_keys()) != 1 else ''})"
-    else:
-        key_status = "Not set — use `/apikey YOUR_KEY`"
+    pinned_keys, _enc, _q, _sm, _pin = await _load_pin_state(context.bot, chat_id)
+    has_gem, has_or = _has_any_api_key(chat_id, uid, pinned_keys)
+    await update.message.reply_text(
+        "<b>🔑 API Keys Status</b>\n"
+        "<blockquote>"
+        f"• Gemini: {'✅ Set' if has_gem else '❌ Not set'}\n"
+        f"• OpenRouter (:free): {'✅ Set' if has_or else '❌ Not set'}"
+        "</blockquote>\n"
+        "<b>Set / Clear:</b>\n"
+        "• <code>/apikey YOUR_GEMINI_KEY</code>\n"
+        "• <code>/orkey sk-or-...</code>\n"
+        "• <code>/apikey clear</code> · <code>/orkey clear</code>\n\n"
+        "<i>No key? Bot automatically runs in Chat Mode!</i>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    uid = update.effective_user.id if update.effective_user else None
+    pinned_keys, _enc, quota_state, _sel_models, _pin = await _load_pin_state(context.bot, chat_id)
+    has_gem, has_or = _has_any_api_key(chat_id, uid, pinned_keys)
     norm_q = normalize_quota_state(quota_state)
     total_today = sum(norm_q["c"].values())
-    models_txt = ", ".join(sel_models) if sel_models else "Auto default chain"
-    cur_prov = STATE.get_provider(chat_id)
-    has_or = bool(STATE.get_or_keys(chat_id) or _env_openrouter_keys())
     await update.message.reply_text(
-        "👋 *Minerunet Gemini Bot*\n\n"
-        f"• Gemini key: *{key_status}* · OpenRouter key: *{'Set' if has_or else 'Not set (`/orkey`)'}*\n"
-        f"• Provider: *{cur_prov}* · Models: `{models_txt}`\n"
-        f"• Quota today: *{total_today}* calls ({len(norm_q['x'])} exhausted)\n"
-        f"• Pipeline: *{cur_mnet}* · Output: *{cur_out}*\n"
-        f"• Allen cropper: *{cropper_label(cur_crop)}*\n\n"
-        "Send any *PDF* (or a *JSON* from AI chat to build HTML with 0 AI calls).\n"
-        "Commands: `/model` `/apikey` `/orkey` `/models` `/quota` `/v4` `/allen` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
-        parse_mode="Markdown",
+        _control_panel_text(chat_id, has_gem, has_or, total_today),
+        parse_mode="HTML",
+        reply_markup=_control_panel_keyboard(chat_id, has_gem, has_or),
+    )
+
+
+async def _send_rich_help(target_msg: Any) -> None:
+    await target_msg.reply_text(
+        "<b>📖 Minerunet Bot — Complete Guide</b>\n\n"
+        "<b>Clean Menu (5 Commands Only)</b>\n"
+        "<blockquote>"
+        "• <code>/start</code> — One-tap Control Panel (Provider, Pipeline, Mode, Output)\n"
+        "• <code>/keys</code> — Set/check Gemini &amp; OpenRouter API keys\n"
+        "• <code>/models</code> — Switch provider &amp; pick Gemini / <code>:free</code> models\n"
+        "• <code>/queue</code> — View/cancel running &amp; queued jobs\n"
+        "• <code>/help</code> — This guide"
+        "</blockquote>\n\n"
+        "<blockquote expandable><b>P1 · Hybrid (Recommended · 0 AI calls)</b>\n"
+        "PyMuPDF (<code>parser.py</code> + <code>detector.py</code>) extracts clean 2-col Q#, options, topics &amp; Answer Key, "
+        "then merges MinerU LaTeX formulas, HTML tables &amp; images by exact bbox. "
+        "Also sends <code>*_v4_check.json</code> if you want to spot-check in AI chat.</blockquote>\n"
+        "<blockquote expandable><b>P2 · Check (Draft + 3k Copy Boxes)</b>\n"
+        "MinerU parses the PDF into a draft JSON. Works on <i>any</i> PDF (even scanned). "
+        "Splits PDFs &gt; 6 pages into sequential chunks — <b>Chunk 2 sends only after you tap Done on Chunk 1</b> (zero scrolling!). "
+        "Paste Gemini's 3k-char patch boxes back one by one, then tap <b>🚀 Build Now</b>.</blockquote>\n"
+        "<blockquote expandable><b>P3 · Allen (1 Q/page Cropper · Zero Mixing)</b>\n"
+        "Uses Old/New Allen cropper (adjustable 150–250 DPI) to place 1 question per page (max 100 Qs/PDF). "
+        "Cross-checks Cropper AK vs MinerU AK and sends a <b>red-highlighted AK image</b> for any mismatch. "
+        "Includes a multi-select Fixer grid (flagged Q#s first) → <b>1 combined PDF</b> → Auto API or Manual 3k boxes.</blockquote>\n"
+        "<blockquote expandable><b>P4 · MinerU Export (0 AI calls)</b>\n"
+        "Runs only MinerU and sends 1 bundle ZIP (keep for <code>/build</code>) + JSON with embedded prompt "
+        "(6-page PDF+JSON pairs if &gt; 6 pages).</blockquote>\n"
+        "<blockquote expandable><b>P5 · Full AI (Legacy · High Quota)</b>\n"
+        "Original end-to-end AI pipeline (~12–30+ API calls/PDF). Resumes from the <b>exact stopped page</b> when switching models/providers — never restarts from page 1! "
+        "Only saves partial progress if all providers exhaust.</blockquote>\n\n"
+        "<i>Tip: Sending a final <code>.json</code> back anytime builds standalone HTML immediately (0 AI calls).</i>",
+        parse_mode="HTML",
     )
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update) or not update.message:
         return
-    await update.message.reply_text(
-        "📖 *Minerunet Bot — Complete Help Guide*\n\n"
-        "*v4 Hybrid Mode: `/v4` (PyMuPDF + MinerU Formulas · 0 Gemini Calls)*\n"
-        "• `/v4` — toggle v4 Hybrid mode (Optional: `/v4 Chapter Name` or `/v4 off`).\n"
-        "• Uses `parser.py` + `detector.py` for clean 2-col Q#, options, topics & AK, merged with MinerU LaTeX formulas, HTML tables & images by exact bbox.\n"
-        "• Sends standalone `.html`, `.zip`, summary table, plus optional `*_v4_check.json` for spot-checking in Gemini.\n\n"
-        "*Allen Mode: `/allen` (Zero-Gemini · 1 Q/page · Zero Mixing)*\n"
-        "• `/allen` — pick *Old Allen* or *New Allen* (0 Gemini calls). Optional: `/allen off`.\n"
-        "• Crops every question onto its own page (max 100 Qs/PDF) → MinerU single-batch → double AK check.\n"
-        "• Any AK mismatch sends a *red-highlighted AK image* with 1-tap `(a)/(b)/(c)/(d)` buttons.\n"
-        "• Use *🔧 Fix Questions* (flagged first!) to multi-select Qs → *1 combined PDF* → Auto API or Manual 3k boxes.\n\n"
-        "*0. v3 Mode: `/v3` (Gemini Check — Fast & Accurate)*\n"
-        "• `/v3` — toggle v3 mode (0 Gemini API calls). Optional: `/v3 Chapter Name` or `/v3 off`.\n"
-        "• Bot runs MinerU → converts to draft Quizzy JSON → sends 1 bundle ZIP + 6-page PDF/JSON pairs.\n"
-        "• Upload PDF + Draft JSON to Gemini chat → paste Gemini's 3k-char patch boxes back one by one.\n"
-        "• Tap *✅ Done Chunk X* between chunks, and *🚀 Build Now* when finished!\n\n"
-        "*1. Quick Conversion (Full AI)*\n"
-        "• Send any `.pdf` → MinerU draft + Gemini extraction + 4-point & table audit → standalone `.html`, `.zip`, and summary table.\n"
-        "• Add a caption on the PDF to set a custom chapter name (or include `old allen` / `new allen`).\n"
-        "• If quota runs out mid-PDF, the bot *saves & sends partial progress* (`.html`, `.zip`, `partial_progress.json` with the resume prompt already inside) so zero quota is wasted.\n\n"
-        "*2. Free Workflow: `/mnet` → Gemini Chat → `/build`*\n"
-        "• `/mnet` — toggle MinerU-only mode (0 Gemini calls). Optional: `/mnet Chapter Name` or `/mnet off`.\n"
-        "• Upload just *2 files* to Gemini chat: *PDF* + `*_mineru.json` (the full prompt is already inside the JSON! Do NOT upload `*_mineru_images.zip` to Gemini).\n"
-        "• Send the final `.json` back here (or reply to `*_mineru_images.zip` with your `.json`).\n"
-        "• If your JSON references `images/...` files, the bot will ask you to send/reply with `*_mineru_images.zip` (or tap *Build without images*).\n"
-        "• `/build Name` — set custom name for the next `.json` upload.\n\n"
-        "*3. Custom Test Mode (`/test`)*\n"
-        "• `/test` — toggle interactive Custom Test HTML output (timer, sections, mark for review, resume, attempts, PDF print, summary report).\n"
-        "• `/test My Test Name` — set name; `/test off` — switch back to Quizzy Chapter mode.\n"
-        "• Works with Full AI, partial resume, `/mnet`, and `/build`!\n\n"
-        "*4. API Key, Models & Quota (Saved in Pin)*\n"
-        "• `/apikey YOUR_KEY` — encrypts your Gemini key(s) in a pinned message & deletes your message. Supports comma-separated multiple keys. `/apikey clear` removes it.\n"
-        "• `/models` — pick which Gemini models to use (inline toggles, or `/models m1,m2`, `/models reset`). Persists across restarts.\n"
-        "• `/quota` — view today's request counts & exhausted models (US Pacific reset). `/quota reset` clears counters.\n\n"
-        "*5. Cropping & Queue*\n"
-        "• `/crop` — choose Allen full-cropper (Off / Old / New) for questions with `>1` real raster image or image-tables.\n"
-        "• `/queue` — show running & queued jobs.\n"
-        "• `/cancel [job_id]` — cancel the active or queued job.\n\n"
-        "*Tips*\n"
-        "• Keep the bot's pinned message pinned so your encrypted key, model list, and quota survive redeploys.\n"
-        "• For PDFs where you only want chapter HTML, keep `/test off`.",
-        parse_mode="Markdown",
-    )
+    await _send_rich_help(update.message)
 
 
 async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1005,7 +1165,28 @@ async def handle_v3_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         nxt = sess["current_chunk"]
         await query.edit_message_text(
             f"✅ Chunk {cur_c} locked (*{sess.get('patches_by_chunk', {}).get(cur_c, 0)}* patches).\n"
-            f"Now upload Chunk *{nxt}/{tot_c}* PDF + JSON to Gemini and paste its boxes here!",
+            f"Sending Chunk *{nxt}/{tot_c}* right below — no scrolling needed!",
+            parse_mode="Markdown",
+        )
+        # Send the NEXT chunk pair right at the bottom of the chat!
+        c_items = sess.get("chunk_items") or []
+        c_rec = next((c for c in c_items if int(c.get("index") or 0) == nxt), None)
+        if c_rec:
+            pdf_p = Path(c_rec["pdf_path"])
+            json_p = Path(c_rec["json_path"])
+            lbl = c_rec.get("pages_label", "?")
+            if pdf_p.is_file():
+                await _send_doc(context.bot, chat_id, pdf_p, f"📤 Chunk {nxt}/{tot_c} (pages {lbl}) — PDF")
+            if json_p.is_file():
+                await _send_doc(
+                    context.bot,
+                    chat_id,
+                    json_p,
+                    f"📤 Chunk {nxt}/{tot_c} (pages {lbl}) — Draft JSON ({c_rec.get('q_count', '?')} Qs)",
+                )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"Upload Chunk *{nxt}/{tot_c}* PDF + JSON to AI chat, then paste its 3k-char boxes here!",
             parse_mode="Markdown",
             reply_markup=_v3_session_keyboard(sess),
         )
@@ -2164,7 +2345,8 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             cmd.extend(["--chapter", job.chapter_override])
         if selected_models:
             cmd.extend(["--models", ",".join(selected_models)])
-        cmd.extend(["--provider", STATE.get_provider(job.chat_id)])
+        raw_prov = STATE.get_provider(job.chat_id)
+        cmd.extend(["--provider", raw_prov if raw_prov in ("auto", "gemini", "openrouter") else "auto"])
         sel_or_models = STATE.get_or_models(job.chat_id)
         if sel_or_models:
             cmd.extend(["--or-models", ",".join(sel_or_models)])
@@ -2290,7 +2472,7 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             return
 
         if res.get("mode") == "v3_draft":
-            # Persist draft JSON and bundle ZIP outside job_dir so they survive cleanup
+            # Persist draft JSON, bundle ZIP, and ALL chunk PDF+JSON files outside job_dir
             sdir = JOBS_DIR / f"v3_{job.chat_id}_{uuid.uuid4().hex[:6]}"
             sdir.mkdir(parents=True, exist_ok=True)
             saved_draft = sdir / Path(res["draft_json_path"]).name
@@ -2299,6 +2481,25 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             if res.get("bundle_zip_path") and Path(res["bundle_zip_path"]).is_file():
                 saved_bundle = sdir / Path(res["bundle_zip_path"]).name
                 shutil.copy2(res["bundle_zip_path"], saved_bundle)
+
+            saved_chunks: list[dict[str, Any]] = []
+            chunks_store = sdir / "chunks"
+            for c_rec in res.get("chunk_items") or []:
+                chunks_store.mkdir(parents=True, exist_ok=True)
+                cp_pdf = Path(c_rec["pdf_path"])
+                cp_json = Path(c_rec["json_path"])
+                dst_pdf = chunks_store / cp_pdf.name
+                dst_json = chunks_store / cp_json.name
+                if cp_pdf.is_file():
+                    shutil.copy2(cp_pdf, dst_pdf)
+                if cp_json.is_file():
+                    shutil.copy2(cp_json, dst_json)
+                saved_chunks.append({
+                    **c_rec,
+                    "pdf_path": str(dst_pdf),
+                    "json_path": str(dst_json),
+                })
+
             old_sess = STATE.v3_sessions.pop(job.chat_id, None)
             if old_sess and old_sess.get("session_dir"):
                 shutil.rmtree(Path(old_sess["session_dir"]), ignore_errors=True)
@@ -2306,6 +2507,7 @@ async def _run_job(app: Application, job: PdfJob) -> None:
                 "session_dir": str(sdir),
                 "draft_path": str(saved_draft),
                 "bundle_path": str(saved_bundle) if saved_bundle else None,
+                "chunk_items": saved_chunks,
                 "chapter": res.get("chapter"),
                 "output_mode": res.get("output_mode") or "quizzy",
                 "total_chunks": int(res.get("total_chunks") or 1),
@@ -2316,16 +2518,33 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             }
             STATE.v3_sessions[job.chat_id] = sess
 
-            for it in res.get("send_items") or []:
-                fp = Path(it["path"])
-                if fp.is_file():
-                    await _send_doc(app.bot, job.chat_id, fp, it["caption"])
+            # Zero-scroll delivery: send bundle ZIP + ONLY Chunk 1 (or single draft JSON)
+            if saved_bundle and saved_bundle.is_file():
+                await _send_doc(app.bot, job.chat_id, saved_bundle, f"🗄️ Bundle ZIP (keep for /build): {saved_bundle.name}")
+            if saved_chunks:
+                c1 = saved_chunks[0]
+                tot_c = int(c1.get("total") or len(saved_chunks))
+                lbl = c1.get("pages_label", "?")
+                if Path(c1["pdf_path"]).is_file():
+                    await _send_doc(app.bot, job.chat_id, Path(c1["pdf_path"]), f"📤 Chunk 1/{tot_c} (pages {lbl}) — PDF")
+                if Path(c1["json_path"]).is_file():
+                    await _send_doc(
+                        app.bot,
+                        job.chat_id,
+                        Path(c1["json_path"]),
+                        f"📤 Chunk 1/{tot_c} (pages {lbl}) — Draft JSON ({c1.get('q_count', '?')} Qs)",
+                    )
+            else:
+                for it in res.get("send_items") or []:
+                    fp = Path(it["path"])
+                    if fp.is_file() and fp.name != (saved_bundle.name if saved_bundle else ""):
+                        await _send_doc(app.bot, job.chat_id, fp, it["caption"])
             await app.bot.send_message(
                 chat_id=job.chat_id,
                 text=res["compact_summary"],
                 reply_markup=_v3_session_keyboard(sess),
             )
-            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ v3 Draft Ready: {job.file_name}")
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ P2 Draft Ready: {job.file_name}")
             return
 
         if res.get("mode") == "allen_mode":
@@ -2492,22 +2711,11 @@ def _ensure_worker_started(app: Application) -> None:
 async def _post_init(app: Application) -> None:
     await app.bot.set_my_commands(
         [
-            BotCommand("start", "Intro & current settings"),
-            BotCommand("apikey", "Set/view/clear encrypted Gemini API key"),
-            BotCommand("model", "Switch Gemini / OpenRouter :free / Auto"),
-            BotCommand("orkey", "Set/clear OpenRouter API key"),
-            BotCommand("models", "Select Gemini models (saved in pin)"),
-            BotCommand("quota", "View/reset today's pinned Gemini quota"),
-            BotCommand("mnet", "MinerU-only export + AI chat prompt"),
-            BotCommand("v4", "v4 Hybrid: PyMuPDF structure + MinerU formulas"),
-            BotCommand("allen", "Zero-Gemini Allen crop (1 Q/page) + Fixer"),
-            BotCommand("v3", "v3 Gemini Check: draft JSON + 3k patch boxes"),
-            BotCommand("test", "Toggle Custom Test HTML mode"),
-            BotCommand("build", "Build HTML/ZIP from uploaded JSON"),
-            BotCommand("crop", "Choose Allen full-cropper (Off/Old/New)"),
-            BotCommand("queue", "Show running & queued jobs"),
-            BotCommand("cancel", "Cancel running or queued job"),
-            BotCommand("help", "How to use the bot"),
+            BotCommand("start", "Control Panel (Provider, Pipeline, Mode, Output)"),
+            BotCommand("keys", "Manage Gemini & OpenRouter API keys"),
+            BotCommand("models", "Switch provider & pick Gemini / :free models"),
+            BotCommand("queue", "Show or cancel running & queued jobs"),
+            BotCommand("help", "Guide to all pipelines (P1-P5)"),
         ]
     )
     _ensure_worker_started(app)
@@ -2561,6 +2769,7 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("keys", cmd_keys))
     app.add_handler(CommandHandler("apikey", cmd_apikey))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CommandHandler("orkey", cmd_orkey))
@@ -2575,6 +2784,7 @@ def main() -> None:
     app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CallbackQueryHandler(handle_panel_callback, pattern=r"^pan:"))
     app.add_handler(CallbackQueryHandler(handle_provider_callback, pattern=r"^prov:"))
     app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
     app.add_handler(CallbackQueryHandler(handle_allen_callback, pattern=r"^allen:"))

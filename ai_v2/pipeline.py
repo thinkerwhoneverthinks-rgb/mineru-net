@@ -1686,6 +1686,7 @@ def run_v3_mineru_draft_pipeline(
         total_pages = 0
 
     total_chunks = 1
+    chunk_items: list[dict[str, Any]] = []
     if total_pages > chunk_size:
         chunks_dir = export_dir / "chunks"
         chunks_dir.mkdir(parents=True, exist_ok=True)
@@ -1733,23 +1734,28 @@ def run_v3_mineru_draft_pipeline(
                     chunk_info=chunk_info,
                 )
                 json_out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                c_rec = {
+                    "index": idx,
+                    "total": total_chunks,
+                    "pages_label": label,
+                    "pdf_path": str(pdf_out),
+                    "json_path": str(json_out),
+                    "q_count": len(chunk_qs),
+                }
+                chunk_items.append(c_rec)
                 send_items.append(
-                    {"path": str(pdf_out), "caption": f"📤 v3 Chunk {idx}/{total_chunks} (pages {label}) — PDF"}
+                    {"path": str(pdf_out), "caption": f"📤 Chunk {idx}/{total_chunks} (pages {label}) — PDF"}
                 )
                 send_items.append(
                     {
                         "path": str(json_out),
-                        "caption": f"📤 v3 Chunk {idx}/{total_chunks} (pages {label}) — Draft JSON ({len(chunk_qs)} Qs)",
+                        "caption": f"📤 Chunk {idx}/{total_chunks} (pages {label}) — Draft JSON ({len(chunk_qs)} Qs)",
                     }
                 )
         summary_msg = (
-            f"🔍 v3 Draft Ready: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
+            f"🔍 P2 Draft Ready: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
             f"Parsed {len(draft_qs)} draft Qs · {len(all_topics)} topic(s) · {len(ak_map)} AK entries · {total_pages} pages.\n"
-            f"Split into {total_chunks} chunk(s) of up to {chunk_size} pages.\n\n"
-            "1. Upload Chunk 1 PDF + JSON to Gemini chat.\n"
-            "2. Paste Gemini's 3k-char patch boxes back here one by one.\n"
-            "3. Tap ✅ Done Chunk 1, then repeat for Chunk 2...\n"
-            "4. When all chunks are pasted, tap 🚀 Build Now!"
+            f"Sending Chunk 1/{total_chunks} now (next chunk sends after you tap Done!)."
         )
     else:
         prompt_txt = build_v3_check_prompt(
@@ -1774,11 +1780,11 @@ def run_v3_mineru_draft_pipeline(
             }
         )
         summary_msg = (
-            f"🔍 v3 Draft Ready: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
+            f"🔍 P2 Draft Ready: {chapter_title} ({_format_elapsed(time.time() - t0)})\n"
             f"Parsed {len(draft_qs)} draft Qs · {len(all_topics)} topic(s) · {len(ak_map)} AK entries.\n\n"
-            f"1. Upload your PDF + `{draft_out_p.name}` to Gemini chat.\n"
-            "2. Paste Gemini's 3k-char patch boxes back here one by one.\n"
-            "3. Tap 🚀 Build Now when all boxes are pasted!"
+            f"1. Upload your PDF + `{draft_out_p.name}` to AI chat.\n"
+            "2. Paste the 3k-char patch boxes back here one by one.\n"
+            "3. Tap 🚀 Build Now when finished!"
         )
 
     elapsed_s = time.time() - t0
@@ -1795,6 +1801,7 @@ def run_v3_mineru_draft_pipeline(
         "topics": all_topics,
         "draft_json_path": str(full_draft_p),
         "bundle_zip_path": str(bundle_zip_p) if has_bundle else None,
+        "chunk_items": chunk_items,
         "elapsed_seconds": round(elapsed_s, 1),
         "elapsed_text": _format_elapsed(elapsed_s),
         "send_items": send_items,
