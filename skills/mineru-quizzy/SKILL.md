@@ -24,14 +24,17 @@ If the user only uploaded the PDF and wants you to run MinerU OCR:
 ## 2. Extract, Write & Visually Check Against the PDF Together
 
 **Always open and visually inspect the original PDF pages** (e.g., via `view_file` on the PDF) alongside MinerU's `content_list.json`, `.md`, and cropped `images/` **while writing the JSON** — never trust raw OCR blindly or guess missing words/options:
-- **Fix OCR omissions & mistakes from the PDF verbatim**: Whenever MinerU drops an option, clips a line, duplicates a phrase, or misreads a formula/symbol, read the exact printed text directly from the PDF page and fix it before building.
+- **Fix OCR omissions, blanks & line breaks from the PDF verbatim**:
+  - Whenever MinerU drops an option, clips a line, duplicates a phrase, or misreads a formula/symbol, read the exact printed text directly from the PDF page and fix it before building.
+  - **Unescape Markdown blanks**: convert MinerU's `\_\_\_\_` / `\_` to clean solid blanks (`________`) — never leave backslashes (`\_`) in HTML or JSON.
+  - **Format multi-statement questions with `<br>`**: put `<br>` before every statement marker (`(i)`, `(ii)`, `(iii)`, `(iv)`, `(v)`, `I.`, `II.`, `A.`, `B.`, `C.`, `D.`, `E.`, and `Choose the correct option.`) so statements read cleanly like the printed book (e.g., Q130, Q132, Q134).
 - **Normalize question numbering & recover missed Qs**: Catch merged headings/dots without spaces (e.g., `103.Maximum` -> `103. Maximum`) so zero questions are skipped.
-- **Preserve exact text & LaTeX**: Use MinerU LaTeX for math/chemistry/physics formulas, fixing only clear OCR errors visible on the PDF pages. Strip running headers/footers and stray `(Page ...)` / `(NCERT, Page ...)` notes.
+- **Preserve exact text & LaTeX**: Use MinerU LaTeX (`$...$`) for math/chemistry/physics formulas, fixing only clear OCR errors visible on the PDF pages. Strip running headers/footers and stray `(Page ...)` / `(NCERT, Page ...)` notes.
 - **Keep exact topic/section headings** and question numbering (`n`).
-- **Handle all 3 HTML table patterns**:
-  1. **Stem table** (e.g., Match List-I / List-II) -> put valid HTML `<table>` inside the question stem/body.
-  2. **Option table / matrix** -> keep a single clean HTML `<table>` placed **last** in the stem (or formatted options matching the exact column layout) so options stay aligned.
-  3. **Assertion–Reason / Statement-I & Statement-II** -> preserve exact labels and bold formatting.
+- **Handle all 3 HTML table patterns (strictly matching `ai_v2/extractor.py` & `ai_v2/prompt_templates.py`)**:
+  - **(A) Stem table** (Match-the-Column, data table, single truth table): put `<table class="data-table"><thead><tr>...</tr></thead><tbody><tr>...</tr></tbody></table>` inside `question` and KEEP the exact printed option text in `options`.
+  - **(B) Option-matrix table** (rows `(a)-(d)` / `(1)-(4)` comparing columns like A/B/C/D, True/False `T/F`, or fill-in-the-blanks): put the 4-row table with `<th>Option</th>` first (`<tr><td><b>(a)</b></td>...</tr>` ... `<tr><td><b>(d)</b></td>...</tr>`) at the **VERY END** of `question` (zero trailing text after `</table>`!), even when the question also has a stem table or an image/SVG (the renderer automatically keeps order: text → stem table → image/SVG → option-matrix table!). Set `options` to `["A", "B", "C", "D"]`.
+  - **(C) Per-option table** (each option `(a)-(d)` has its own mini table, e.g., semiconductor truth tables): put clean HTML `<table>...</table>` directly inside each slot of `options` (no crop needed for pure-text tables).
 - **Visually verify every image & convert graphs/diagrams to inline SVG**:
   - Open cropped files in `images/` before attaching them so stray banners (e.g., `PROGRESS CHECK`, watermarks) are removed and shifted images (attached to the wrong Q# or stacked under one option) are moved to the exact right question/option.
   - **Convert clean graphs, plots, flowcharts, stylized age pyramids, circuits, and simple line diagrams to crisp inline `data:image/svg+xml;base64,...` SVGs** (white background, crisp axes/arrows/labels, exact curves matching the PDF) instead of keeping grainy/yellow scanned JPEG crops.
@@ -47,8 +50,8 @@ Use `build_from_json_pipeline()` from `ai_v2/pipeline.py` (or `draft_to_quizzy_j
 - `<slug>.html` (standalone single-file quiz/test with MathJax 3 CDN)
 - `<slug>.zip` (bundle with JSON, HTML, and assets)
 
-Before replying, run a quick verification check on the generated `.json` and `.html`:
-- Confirm **total Q#s**, **0 missing/duplicate Q#s**, **AK populated (`correct in (0, 1, 2, 3)`)**, **4 valid options (or option images)** per question, **embedded `data:image/` count**, and **table Q#s**.
+Before replying, run `_run_local_quality_checks()` (or equivalent) on the generated `.json` and `.html`:
+- Confirm **total Q#s**, **0 missing/duplicate Q#s**, **AK populated (`correct in (0, 1, 2, 3)`)**, **4 valid options (or option images)** per question, **0 leftover `\_` blanks**, **embedded SVG & raster counts**, **stem tables (Type A)**, **option-matrix tables (Type B)** with **`opt_table_last: OK`**, and **per-option tables (Type C)**.
 - Remind the user to download and open the `.html` in a normal browser with internet access so MathJax 3 renders `$ ... $` LaTeX cleanly (offline/in-app previews block the CDN script and show raw `$ ... $`).
 
 ## 4. Present Compact Audit Summary Table
@@ -59,6 +62,7 @@ Finish by giving the user:
   - Total questions extracted & missing Q#s
   - Topic count & topic names
   - Answer Key coverage & any missing/flagged Q#s
-  - Table questions (stem tables & option matrices)
-  - Image questions (cropped images vs inline SVGs)
+  - Blanks check (0 leftover `\_`) & multi-statement `<br>` formatting
+  - **Stem tables (Type A)**, **Option-matrix tables (Type B)**, **Per-option tables (Type C)**, and **`Opt. Table Last`** status (`OK` / flagged Q#s)
+  - Image questions (inline SVGs vs cropped raster images)
   - Key corrections made vs raw MinerU output
