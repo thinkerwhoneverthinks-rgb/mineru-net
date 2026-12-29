@@ -32,9 +32,10 @@ If the user only uploaded the PDF and wants you to run MinerU OCR:
   1. **Stem table** (e.g., Match List-I / List-II) -> put valid HTML `<table>` inside the question stem/body.
   2. **Option table / matrix** -> keep a single clean HTML `<table>` placed **last** in the stem (or formatted options matching the exact column layout) so options stay aligned.
   3. **Assertion–Reason / Statement-I & Statement-II** -> preserve exact labels and bold formatting.
-- **Visually verify every image & diagram**:
+- **Visually verify every image & convert graphs/diagrams to inline SVG**:
   - Open cropped files in `images/` before attaching them so stray banners (e.g., `PROGRESS CHECK`, watermarks) are removed and shifted images (attached to the wrong Q# or stacked under one option) are moved to the exact right question/option.
-  - For diagrams, graphs, or circuits missing from MinerU crops, either crop from the PDF or create a clean inline `data:image/svg+xml` data URI.
+  - **Convert clean graphs, plots, flowcharts, stylized age pyramids, circuits, and simple line diagrams to crisp inline `data:image/svg+xml;base64,...` SVGs** (white background, crisp axes/arrows/labels, exact curves matching the PDF) instead of keeping grainy/yellow scanned JPEG crops.
+  - Keep **complex photographs, biological specimens, or dense real-data charts** (e.g., multi-bar census age-sex pyramids) as clean cropped raster images so no fine data is lost.
 - **Answer Key**:
   - Cross-check every question's answer key entry (`ak`) against the PDF's Answer Key page (and its cropped image if present).
   - When calling `draft_to_quizzy_json()`, pass `ak_map` values as **integers** (`0`=A, `1`=B, `2`=C, `3`=D) — never strings — so every question's `correct` field is populated.
