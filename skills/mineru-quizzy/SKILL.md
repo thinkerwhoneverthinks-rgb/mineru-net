@@ -21,27 +21,34 @@ If the user only uploaded the PDF and wants you to run MinerU OCR:
 - If missing, emit a secure HTTP secret credential card for host `mineru.net` with env var `MINERU_API_KEY`, then wait for the user to save it.
 - Once configured, run `parse_mineru.py` on the PDF to produce `content_list.json`, `*.md`, and `images/`.
 
-## 2. Extract & Verify Questions Directly
+## 2. Extract, Write & Visually Check Against the PDF Together
 
-Read **both** the MinerU `content_list` / Markdown **and** the PDF pages (visual check) to write clean, verified JSON:
-- **Preserve exact text & LaTeX**: Use MinerU LaTeX for math/chemistry/physics formulas, fixing only clear OCR errors visible on the PDF pages.
+**Always open and visually inspect the original PDF pages** (e.g., via `view_file` on the PDF) alongside MinerU's `content_list.json`, `.md`, and cropped `images/` **while writing the JSON** — never trust raw OCR blindly or guess missing words/options:
+- **Fix OCR omissions & mistakes from the PDF verbatim**: Whenever MinerU drops an option, clips a line, duplicates a phrase, or misreads a formula/symbol, read the exact printed text directly from the PDF page and fix it before building.
+- **Normalize question numbering & recover missed Qs**: Catch merged headings/dots without spaces (e.g., `103.Maximum` -> `103. Maximum`) so zero questions are skipped.
+- **Preserve exact text & LaTeX**: Use MinerU LaTeX for math/chemistry/physics formulas, fixing only clear OCR errors visible on the PDF pages. Strip running headers/footers and stray `(Page ...)` / `(NCERT, Page ...)` notes.
 - **Keep exact topic/section headings** and question numbering (`n`).
 - **Handle all 3 HTML table patterns**:
   1. **Stem table** (e.g., Match List-I / List-II) -> put valid HTML `<table>` inside the question stem/body.
   2. **Option table / matrix** -> keep a single clean HTML `<table>` placed **last** in the stem (or formatted options matching the exact column layout) so options stay aligned.
   3. **Assertion–Reason / Statement-I & Statement-II** -> preserve exact labels and bold formatting.
-- **Images & diagrams**:
-  - Map cropped MinerU images from `images/` to the exact question (`image_url` / `images`).
-  - For simple line diagrams, graphs, or circuits missing from MinerU crops, either keep the PDF crop or generate a clean inline `data:image/svg+xml` data URI.
+- **Visually verify every image & diagram**:
+  - Open cropped files in `images/` before attaching them so stray banners (e.g., `PROGRESS CHECK`, watermarks) are removed and shifted images (attached to the wrong Q# or stacked under one option) are moved to the exact right question/option.
+  - For diagrams, graphs, or circuits missing from MinerU crops, either crop from the PDF or create a clean inline `data:image/svg+xml` data URI.
 - **Answer Key**:
-  - Cross-check every question's answer key entry (`ak`) against the PDF's Answer Key page and flag any missing or mismatched numbers.
+  - Cross-check every question's answer key entry (`ak`) against the PDF's Answer Key page (and its cropped image if present).
+  - When calling `draft_to_quizzy_json()`, pass `ak_map` values as **integers** (`0`=A, `1`=B, `2`=C, `3`=D) — never strings — so every question's `correct` field is populated.
 
-## 3. Build Standalone HTML + ZIP
+## 3. Build & Verify Standalone HTML + ZIP
 
-Use `build_from_json_pipeline()` from `ai_v2/pipeline.py` (with `output_mode="quizzy"` or `output_mode="test"` as requested) to embed images and generate:
+Use `build_from_json_pipeline()` from `ai_v2/pipeline.py` (or `draft_to_quizzy_json()` + `write_question_cafe_html()` / `write_custom_test_html()` + `_build_zip()` when working from an existing MinerU bundle) to embed images and generate:
 - `<slug>.json`
-- `<slug>.html` (standalone single-file quiz/test)
+- `<slug>.html` (standalone single-file quiz/test with MathJax 3 CDN)
 - `<slug>.zip` (bundle with JSON, HTML, and assets)
+
+Before replying, run a quick verification check on the generated `.json` and `.html`:
+- Confirm **total Q#s**, **0 missing/duplicate Q#s**, **AK populated (`correct in (0, 1, 2, 3)`)**, **4 valid options (or option images)** per question, **embedded `data:image/` count**, and **table Q#s**.
+- Remind the user to download and open the `.html` in a normal browser with internet access so MathJax 3 renders `$ ... $` LaTeX cleanly (offline/in-app previews block the CDN script and show raw `$ ... $`).
 
 ## 4. Present Compact Audit Summary Table
 
