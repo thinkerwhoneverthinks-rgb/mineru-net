@@ -2161,3 +2161,177 @@ def run_allen_mode_pipeline(
     }
 
 
+def run_v4_hybrid_pipeline(
+    pdf_path: Path,
+    work_dir: Path,
+    chapter_title: str,
+    on_status: Callable[[str], None] | None = None,
+    output_mode: str = "quizzy",
+) -> dict[str, Any]:
+    """v4 Hybrid (0 Gemini calls):
+    - PyMuPDF structural parser (v4_parser + v4_detector) for exact Q#, 2-col order,
+      options, topics, and spatial Answer Key.
+    - MinerU for crisp LaTeX formulas, HTML tables, and images matched strictly by
+      page_idx + bbox overlap.
+    - Builds standalone HTML + ZIP immediately + rich summary + v4 check JSON."""
+    t0 = time.time()
+    load_dotenv_light(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+    from ai_v2.v4_hybrid import merge_v4_parser_with_mineru
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    pdf_path = pdf_path.resolve()
+    slug = slugify(chapter_title)
+    ocr_root = work_dir / "v4_ocr"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    ocr_dir = ocr_root / pdf_path.stem
+
+    emit(f"⏳ [/v4] Running MinerU on `{pdf_path.name}` for formulas, tables & images...")
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"MinerU failed with exit code {proc.returncode}")
+
+    emit("🧬 [/v4] Merging PyMuPDF structure (parser.py + detector.py) with MinerU formulas & tables...")
+    raw_cl, _raw_md = _load_mineru_data(ocr_dir)
+    mineru_ak = parse_answer_key_from_mineru(ocr_dir) if ocr_dir.is_dir() else {}
+    merged = merge_v4_parser_with_mineru(
+        pdf_path=pdf_path,
+        raw_cl=raw_cl,
+        chapter_title=chapter_title,
+        mineru_ak=mineru_ak,
+    )
+    draft_qs = merged["qs"]
+    resolved_ak = merged["ak"]
+    ak_mismatches = merged["ak_mismatches"]
+    flagged_qs = merged["flagged_qs"]
+    stats = merged["stats"]
+
+    # Copy MinerU images into quizzy output dir so embed_images=True embeds them cleanly
+    out_dir = work_dir / "quizzy"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    imgs_src = ocr_dir / "images"
+    if imgs_src.is_dir():
+        out_imgs = out_dir / "images"
+        out_imgs.mkdir(parents=True, exist_ok=True)
+        for img_f in sorted(imgs_src.iterdir()):
+            if img_f.is_file():
+                shutil.copy2(img_f, out_imgs / img_f.name)
+
+    quizzy_json = draft_to_quizzy_json(draft_qs, resolved_ak, chapter_title)
+    out_json_p = out_dir / f"{slug}.json"
+    out_html_p = out_dir / f"{slug}.html"
+    if (output_mode or "").lower() == "test":
+        final_obj = quizzy_json_to_custom_test_data(quizzy_json, test_name=chapter_title)
+        out_json_p.write_text(json.dumps(final_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_custom_test_html(final_obj, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    else:
+        out_json_p.write_text(json.dumps(quizzy_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_question_cafe_html(quizzy_json, out_html_p, asset_base_dir=out_dir, embed_images=True)
+    zip_path = _build_zip(out_dir, slug)
+
+    # Also build optional bundle zip + v3-compatible check JSON if user wants to verify in Gemini chat
+    bundle_zip_p = work_dir / f"{slug}_v4_mineru_bundle.zip"
+    has_bundle = _build_mineru_bundle_zip(ocr_dir, bundle_zip_p, slug)
+    topics = collect_topics(draft_qs)
+    check_prompt = build_v3_check_prompt(
+        chapter_title=chapter_title,
+        output_mode=output_mode,
+        topic_count=len(topics),
+        topics=topics,
+    )
+    check_json_p = work_dir / f"{slug}_v4_check.json"
+    check_payload = build_draft_payload(
+        chapter_title=chapter_title,
+        qs=draft_qs,
+        ak_map=resolved_ak,
+        instructions=check_prompt,
+        output_mode=output_mode,
+    )
+    check_json_p.write_text(json.dumps(check_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    all_qnums = [int(q["n"]) for q in draft_qs]
+    missing_q = sorted(set(range(1, max(all_qnums) + 1)) - set(all_qnums)) if all_qnums else []
+    missing_ak = [int(q["n"]) for q in draft_qs if q["n"] not in resolved_ak]
+    checks, st_t, opt_t = _run_local_quality_checks(
+        quizzy_json,
+        out_dir,
+        {
+            "options_match": "OK" if not flagged_qs else f"{len(flagged_qs)} flagged",
+            "images_right_place": "OK (bbox)",
+            "required_media_present": "OK",
+            "no_misplaced_images": "OK (bbox)",
+            "tables_ok": "OK",
+            "opt_table_last": "OK",
+        },
+    )
+    crop_qnums = sorted(int(q["n"]) for q in draft_qs if q.get("image_url") or q.get("images"))
+    summary_html = _build_rich_table_html(
+        chapter_title=chapter_title,
+        elapsed_text=_format_elapsed(time.time() - t0),
+        total_q=len(draft_qs),
+        missing_qs=missing_q,
+        missing_ak=missing_ak,
+        topic_count=len(topics),
+        svg_qnums=[],
+        crop_qnums=crop_qnums,
+        table_qnums=st_t,
+        opt_table_qnums=opt_t,
+        checks=checks,
+        usage_line=(
+            f"/v4 Hybrid (0 Gemini calls) · LaTeX enriched: {stats['latex_enriched']} · "
+            f"Tables: {stats['tables_attached']} · Images: {stats['images_attached']} · "
+            f"AK mismatches: {len(ak_mismatches)} · Flagged: {len(flagged_qs)}"
+        ),
+    )
+    elapsed_s = time.time() - t0
+    return {
+        "ok": True,
+        "mode": "v4_hybrid",
+        "output_mode": output_mode,
+        "chapter": chapter_title,
+        "slug": slug,
+        "question_count": len(draft_qs),
+        "topic_count": len(topics),
+        "flagged_qs": flagged_qs,
+        "ak_mismatches": ak_mismatches,
+        "stats": stats,
+        "html_path": str(out_html_p),
+        "json_path": str(out_json_p),
+        "zip_path": str(zip_path),
+        "check_json_path": str(check_json_p),
+        "bundle_zip_path": str(bundle_zip_p) if has_bundle else None,
+        "elapsed_seconds": round(elapsed_s, 1),
+        "elapsed_text": _format_elapsed(elapsed_s),
+        "compact_summary_html": summary_html,
+        "compact_summary": (
+            f"🧬 /v4 Hybrid Done: {chapter_title} ({len(draft_qs)} Qs · {len(topics)} topics · "
+            f"{stats['latex_enriched']} LaTeX fixes · {len(flagged_qs)} flagged)"
+        ),
+    }
+
+
+

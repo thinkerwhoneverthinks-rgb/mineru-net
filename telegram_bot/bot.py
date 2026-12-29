@@ -243,6 +243,7 @@ class BotState:
         self.user_croppers: dict[int, str] = {}
         self.user_mnet_mode: dict[int, bool] = {}
         self.user_v3_mode: dict[int, bool] = {}
+        self.user_v4_mode: dict[int, bool] = {}
         self.v3_sessions: dict[int, dict[str, Any]] = {}
         self.user_allen_mode: dict[int, str | None] = {}
         self.user_allen_dpi: dict[int, int] = {}
@@ -266,6 +267,9 @@ class BotState:
 
     def is_v3_mode(self, chat_id: int) -> bool:
         return self.user_v3_mode.get(chat_id, False)
+
+    def is_v4_mode(self, chat_id: int) -> bool:
+        return self.user_v4_mode.get(chat_id, False)
 
     def get_allen_mode(self, chat_id: int) -> str | None:
         return self.user_allen_mode.get(chat_id)
@@ -396,6 +400,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     cur_out = "Custom Test (/test)" if STATE.get_output_mode(chat_id) == "test" else "Quizzy Chapter"
     if STATE.get_allen_mode(chat_id):
         cur_mnet = f"Allen Crop+MinerU (/allen · {STATE.get_allen_mode(chat_id)})"
+    elif STATE.is_v4_mode(chat_id):
+        cur_mnet = "v4 Hybrid (/v4)"
     elif STATE.is_v3_mode(chat_id):
         cur_mnet = "v3 Gemini Check (/v3)"
     elif STATE.is_mnet_mode(chat_id):
@@ -420,7 +426,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"• Pipeline: *{cur_mnet}* · Output: *{cur_out}*\n"
         f"• Allen cropper: *{cropper_label(cur_crop)}*\n\n"
         "Send any *PDF* (or a *JSON* from AI chat to build HTML with 0 AI calls).\n"
-        "Commands: `/apikey` `/models` `/quota` `/allen` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
+        "Commands: `/apikey` `/models` `/quota` `/v4` `/allen` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
         parse_mode="Markdown",
     )
 
@@ -430,6 +436,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.message.reply_text(
         "📖 *Minerunet Bot — Complete Help Guide*\n\n"
+        "*v4 Hybrid Mode: `/v4` (PyMuPDF + MinerU Formulas · 0 Gemini Calls)*\n"
+        "• `/v4` — toggle v4 Hybrid mode (Optional: `/v4 Chapter Name` or `/v4 off`).\n"
+        "• Uses `parser.py` + `detector.py` for clean 2-col Q#, options, topics & AK, merged with MinerU LaTeX formulas, HTML tables & images by exact bbox.\n"
+        "• Sends standalone `.html`, `.zip`, summary table, plus optional `*_v4_check.json` for spot-checking in Gemini.\n\n"
         "*Allen Mode: `/allen` (Zero-Gemini · 1 Q/page · Zero Mixing)*\n"
         "• `/allen` — pick *Old Allen* or *New Allen* (0 Gemini calls). Optional: `/allen off`.\n"
         "• Crops every question onto its own page (max 100 Qs/PDF) → MinerU single-batch → double AK check.\n"
@@ -677,6 +687,45 @@ def _v3_session_keyboard(sess: dict[str, Any]) -> InlineKeyboardMarkup:
         InlineKeyboardButton("🗑 Cancel v3", callback_data="v3:cancel"),
     ])
     return InlineKeyboardMarkup(rows)
+
+
+async def cmd_v4(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip() if context.args else ""
+    if arg.lower() in ("off", "stop", "0", "ai"):
+        STATE.user_v4_mode[chat_id] = False
+        await update.message.reply_text("✅ v4 Hybrid mode *OFF*.", parse_mode="Markdown")
+        return
+    if arg:
+        STATE.user_pending_name[chat_id] = arg
+        STATE.user_v4_mode[chat_id] = True
+        STATE.user_v3_mode[chat_id] = False
+        STATE.user_mnet_mode[chat_id] = False
+        STATE.user_allen_mode[chat_id] = None
+        await update.message.reply_text(
+            f"🧬 *v4 Hybrid mode ON* — next PDF as *{arg}*.\n"
+            "Uses `parser.py` + `detector.py` for clean Q#/options/topics/AK + MinerU for formulas, HTML tables & images (0 Gemini calls).\n"
+            "Use `/v4 off` to switch back.",
+            parse_mode="Markdown",
+        )
+        return
+    new_val = not STATE.is_v4_mode(chat_id)
+    STATE.user_v4_mode[chat_id] = new_val
+    if new_val:
+        STATE.user_v3_mode[chat_id] = False
+        STATE.user_mnet_mode[chat_id] = False
+        STATE.user_allen_mode[chat_id] = None
+        await update.message.reply_text(
+            "🧬 *v4 Hybrid mode ON* (0 Gemini API calls)\n"
+            "Send your PDF → PyMuPDF parses clean 2-col Q#/options/topics/AK, then merges MinerU LaTeX formulas, HTML tables & images by exact bbox!\n"
+            "Also sends `*_v4_check.json` if you want to spot-check in Gemini chat.\n"
+            "Use `/v4 off` to turn off.",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text("✅ v4 Hybrid mode *OFF*.", parse_mode="Markdown")
 
 
 async def cmd_v3(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1795,6 +1844,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     allen_crop = STATE.get_allen_mode(chat_id)
     if allen_crop:
         job_mode = "allen"
+    elif STATE.is_v4_mode(chat_id) or raw_caption.lower() in ("v4", "hybrid"):
+        job_mode = "v4"
     elif STATE.is_v3_mode(chat_id) or raw_caption.lower() in ("v3", "check"):
         job_mode = "v3"
     elif STATE.is_mnet_mode(chat_id) or raw_caption.lower() in ("mnet", "mineru"):
@@ -1809,13 +1860,15 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_text(
                 "🔑 No Gemini API key found.\n"
                 "• Set your own key with `/apikey YOUR_GEMINI_KEY`, OR\n"
-                "• Use `/allen`, `/v3`, or `/mnet` (0 Gemini API calls)!",
+                "• Use `/v4`, `/allen`, `/v3`, or `/mnet` (0 Gemini API calls)!",
                 parse_mode="Markdown",
             )
             return
         key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
     elif job_mode == "allen":
         key_tag = f"allen:{allen_crop}"
+    elif job_mode == "v4":
+        key_tag = "v4-hybrid"
     elif job_mode == "v3":
         key_tag = "v3-draft"
     elif job_mode == "mnet":
@@ -2033,6 +2086,36 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ MinerU Done: {job.file_name}")
             return
 
+        if res.get("mode") == "v4_hybrid":
+            await _send_doc(app.bot, job.chat_id, Path(res["zip_path"]), f"🧬 {res['chapter']} — /v4 ZIP bundle")
+            await _send_doc(app.bot, job.chat_id, Path(res["html_path"]), f"🌐 {res['chapter']} — /v4 Standalone HTML")
+            if res.get("check_json_path") and Path(res["check_json_path"]).is_file():
+                await _send_doc(
+                    app.bot,
+                    job.chat_id,
+                    Path(res["check_json_path"]),
+                    f"📤 Optional Gemini Check JSON (upload w/ PDF): {Path(res['check_json_path']).name}",
+                )
+            if res.get("bundle_zip_path") and Path(res["bundle_zip_path"]).is_file():
+                await _send_doc(
+                    app.bot,
+                    job.chat_id,
+                    Path(res["bundle_zip_path"]),
+                    f"🗄️ MinerU Bundle ZIP (keep for /build): {Path(res['bundle_zip_path']).name}",
+                )
+            if res.get("compact_summary_html"):
+                await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary_html"], parse_mode="HTML")
+            else:
+                await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary"])
+            flagged = res.get("flagged_qs") or []
+            if flagged:
+                await app.bot.send_message(
+                    chat_id=job.chat_id,
+                    text=f"⚠️ Flagged Q#s to spot-check ({len(flagged)}): {', '.join(f'Q{q}' for q in flagged[:40])}",
+                )
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ /v4 Hybrid Done: {job.file_name}")
+            return
+
         if res.get("mode") == "v3_draft":
             # Persist draft JSON and bundle ZIP outside job_dir so they survive cleanup
             sdir = JOBS_DIR / f"v3_{job.chat_id}_{uuid.uuid4().hex[:6]}"
@@ -2241,6 +2324,7 @@ async def _post_init(app: Application) -> None:
             BotCommand("models", "Select Gemini models (saved in pin)"),
             BotCommand("quota", "View/reset today's pinned Gemini quota"),
             BotCommand("mnet", "MinerU-only export + AI chat prompt"),
+            BotCommand("v4", "v4 Hybrid: PyMuPDF structure + MinerU formulas"),
             BotCommand("allen", "Zero-Gemini Allen crop (1 Q/page) + Fixer"),
             BotCommand("v3", "v3 Gemini Check: draft JSON + 3k patch boxes"),
             BotCommand("test", "Toggle Custom Test HTML mode"),
@@ -2306,6 +2390,7 @@ def main() -> None:
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("mnet", cmd_mnet))
+    app.add_handler(CommandHandler("v4", cmd_v4))
     app.add_handler(CommandHandler("allen", cmd_allen))
     app.add_handler(CommandHandler("v3", cmd_v3))
     app.add_handler(CommandHandler("test", cmd_test))
