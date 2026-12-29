@@ -371,37 +371,45 @@ MultiProviderRouter = GeminiRouter
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 DEFAULT_OPENROUTER_FREE_MODELS: list[str] = [
-    "meta-llama/llama-3.1-8b-instruct:free",
-    "meta-llama/llama-3.1-70b-instruct:free",
-    "google/gemini-2.0-flash-exp:free",
-    "microsoft/phi-3-mini-128k-instruct:free",
-    "gryphe/mythomax-l2-13b:free",
-    "openchat/openchat-7b:free",
-    "nousresearch/nous-hermes-2-mixtral-8x7b-dpo:free",
-    "mistralai/mistral-7b-instruct:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "openrouter/free",
 ]
 
 DEFAULT_OPENROUTER_FAST = [
-    "meta-llama/llama-3.1-8b-instruct:free",
-    "mistralai/mistral-7b-instruct:free",
-    "openchat/openchat-7b:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "openrouter/free",
 ]
 DEFAULT_OPENROUTER_STRONG = [
-    "meta-llama/llama-3.1-70b-instruct:free",
-    "google/gemini-2.0-flash-exp:free",
-    "meta-llama/llama-3.1-8b-instruct:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "openrouter/free",
 ]
+
+
+def is_allowed_free_openrouter_model(model_id: str) -> bool:
+    """Hard guard: allow ONLY OpenRouter free model IDs (`:free` suffix or `openrouter/free`)."""
+    m = (model_id or "").strip().lower()
+    return bool(m) and (m == "openrouter/free" or m.endswith(":free"))
 
 
 def _openrouter_free_models() -> list[str]:
     raw = os.environ.get("OPENROUTER_FREE_MODELS")
     if raw and raw.strip():
-        return _split_csv(raw)
+        filtered = [m for m in _split_csv(raw) if is_allowed_free_openrouter_model(m)]
+        if filtered:
+            return filtered
     return list(DEFAULT_OPENROUTER_FREE_MODELS)
 
 
 class OpenRouterRouter:
-    """Routes Vision JSON calls across OpenRouter free models only."""
+    """Routes Vision JSON calls across OpenRouter `:free` models ONLY."""
 
     def __init__(
         self,
@@ -410,6 +418,7 @@ class OpenRouterRouter:
         on_status: Callable[[str], None] | None = None,
         api_keys: list[str] | str | None = None,
         quota_state: dict[str, Any] | None = None,
+        selected_models: list[str] | None = None,
     ) -> None:
         self.pace_seconds = max(0.0, float(pace_seconds))
         self.max_retries = max(1, int(max_retries))
@@ -427,20 +436,28 @@ class OpenRouterRouter:
         self.api_keys = _dedupe_preserve_order(keys)
         self.api_key = self.api_keys[0] if self.api_keys else ""
 
-        fast_pref = _split_csv(os.environ.get("OPENROUTER_FAST_MODELS")) or list(
-            DEFAULT_OPENROUTER_FAST
-        )
-        strong_pref = _split_csv(os.environ.get("OPENROUTER_STRONG_MODELS")) or list(
-            DEFAULT_OPENROUTER_STRONG
-        )
-        allowed = set(_openrouter_free_models())
+        allowed_list = _openrouter_free_models()
+        allowed = set(allowed_list)
 
-        self.fast_models = [m for m in fast_pref if m in allowed]
-        self.strong_models = [m for m in strong_pref if m in allowed]
-        if not self.fast_models:
-            self.fast_models = list(allowed)
-        if not self.strong_models:
-            self.strong_models = list(allowed)
+        sel_free = [
+            m.strip()
+            for m in (selected_models or [])
+            if is_allowed_free_openrouter_model(m)
+        ]
+        if sel_free:
+            self.fast_models = _dedupe_preserve_order(sel_free)
+            self.strong_models = _dedupe_preserve_order(sel_free)
+        else:
+            fast_pref = [
+                m for m in (_split_csv(os.environ.get("OPENROUTER_FAST_MODELS")) or list(DEFAULT_OPENROUTER_FAST))
+                if is_allowed_free_openrouter_model(m)
+            ]
+            strong_pref = [
+                m for m in (_split_csv(os.environ.get("OPENROUTER_STRONG_MODELS")) or list(DEFAULT_OPENROUTER_STRONG))
+                if is_allowed_free_openrouter_model(m)
+            ]
+            self.fast_models = [m for m in fast_pref if m in allowed] or list(allowed_list)
+            self.strong_models = [m for m in strong_pref if m in allowed] or list(allowed_list)
 
         self.routes: dict[str, list[str]] = {
             "fast": self.fast_models,
@@ -519,6 +536,9 @@ class OpenRouterRouter:
     ) -> tuple[str, int, int]:
         import requests
 
+        if not is_allowed_free_openrouter_model(model_id):
+            raise RuntimeError(f"Blocked non-free OpenRouter model: {model_id}")
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -552,6 +572,8 @@ class OpenRouterRouter:
             json=payload,
             timeout=120,
         )
+        if resp.status_code == 402:
+            raise RuntimeError(f"HTTP 402 Payment Required for {model_id}: {resp.text[:200]}")
         resp.raise_for_status()
         data = resp.json()
 
@@ -578,8 +600,9 @@ class OpenRouterRouter:
         for m in self.routes.get(fallback_tier) or []:
             if m not in candidates:
                 candidates.append(m)
+        candidates = [m for m in candidates if is_allowed_free_openrouter_model(m)]
         if not candidates:
-            raise RuntimeError("No OpenRouter free models configured. Set OPENROUTER_API_KEY.")
+            raise RuntimeError("No OpenRouter `:free` models configured. Set OPENROUTER_API_KEY.")
 
         last_err: Exception | None = None
         for model_id in candidates:
@@ -601,9 +624,13 @@ class OpenRouterRouter:
                     last_err = exc
                     err_txt = str(exc)
                     low = err_txt.lower()
-                    if any(h in low for h in ("401", "403", "unauthorized", "invalid", "api key")):
+                    if any(h in low for h in ("401", "403", "unauthorized", "invalid api key")):
                         self._emit(f"⚠️ OpenRouter key invalid/unauthorized on {label}; stopping OpenRouter...")
                         self._exhausted_models.update(candidates)
+                        break
+                    if any(h in low for h in ("402", "payment required", "insufficient credits", "blocked non-free")):
+                        self._mark_exhausted(model_id)
+                        self._emit(f"⏭️ {tag} is not free (402) on {label}; skipping immediately...")
                         break
                     if any(h in low for h in ("404", "not found", "model_not_found")):
                         self._mark_exhausted(model_id)
@@ -636,6 +663,80 @@ class OpenRouterRouter:
         )
 
 
+class HybridRouter:
+    """Routes calls to Gemini first and automatically falls back to OpenRouter `:free` vision models."""
+
+    def __init__(
+        self,
+        gemini_router: GeminiRouter | None,
+        openrouter_router: OpenRouterRouter | None,
+        on_status: Callable[[str], None] | None = None,
+    ) -> None:
+        self.gemini = gemini_router
+        self.openrouter = openrouter_router
+        self.on_status = on_status
+
+    @property
+    def _quota(self) -> dict[str, Any]:
+        if self.gemini is not None:
+            return self.gemini._quota
+        if self.openrouter is not None:
+            return self.openrouter._quota
+        return normalize_quota_state(None)
+
+    def has_any_provider(self) -> bool:
+        return bool(
+            (self.gemini and self.gemini.has_any_provider())
+            or (self.openrouter and self.openrouter.has_any_provider())
+        )
+
+    def export_quota_state(self) -> dict[str, Any]:
+        base = self.gemini.export_quota_state() if self.gemini else normalize_quota_state(None)
+        if self.openrouter:
+            oq = self.openrouter.export_quota_state()
+            for k, v in oq.get("c", {}).items():
+                base["c"][k] = max(int(base["c"].get(k, 0)), int(v))
+            merged_x = sorted(set(base.get("x") or []) | set(oq.get("x") or []))
+            base["x"] = merged_x
+        return base
+
+    def generate_json(
+        self,
+        prompt: str,
+        image_paths: list[Path],
+        tier: str = "fast",
+        label: str = "ai_call",
+        max_tokens: int = 8192,
+    ) -> dict[str, Any]:
+        g_err: Exception | None = None
+        if self.gemini and self.gemini.has_any_provider():
+            try:
+                return self.gemini.generate_json(prompt, image_paths, tier=tier, label=label, max_tokens=max_tokens)
+            except Exception as exc:
+                g_err = exc
+                if self.openrouter and self.openrouter.has_any_provider():
+                    msg = f"🔄 Gemini unavailable on {label} ({str(exc)[:90]}); switching to OpenRouter :free..."
+                    print(msg, flush=True)
+                    if self.on_status:
+                        try:
+                            self.on_status(msg)
+                        except Exception:
+                            pass
+                else:
+                    raise
+        if self.openrouter and self.openrouter.has_any_provider():
+            return self.openrouter.generate_json(prompt, image_paths, tier=tier, label=label, max_tokens=max_tokens)
+        raise RuntimeError(f"No AI provider available for {label}: {g_err}")
+
+    def format_usage_line(self) -> str:
+        parts: list[str] = []
+        if self.gemini and self.gemini.stats.get("calls"):
+            parts.append(self.gemini.format_usage_line())
+        if self.openrouter and self.openrouter.stats.get("calls"):
+            parts.append(self.openrouter.format_usage_line())
+        return " | ".join(parts) if parts else "AI calls: 0"
+
+
 def create_router(
     provider: str,
     *,
@@ -643,20 +744,42 @@ def create_router(
     max_retries: int = 2,
     on_status: Callable[[str], None] | None = None,
     api_keys: list[str] | str | None = None,
+    openrouter_api_keys: list[str] | str | None = None,
     allow_env_keys: bool = True,
     quota_state: dict[str, Any] | None = None,
+    selected_models: list[str] | None = None,
+    selected_openrouter_models: list[str] | None = None,
 ) -> Any:
-    """Factory: returns a GeminiRouter or OpenRouterRouter based on provider name."""
-    provider = (provider or "gemini").strip().lower()
-    if provider in ("openrouter", "or"):
+    """Factory: returns GeminiRouter, OpenRouterRouter, or HybridRouter (auto fallback)."""
+    prov = (provider or "gemini").strip().lower()
+    if prov in ("openrouter", "or"):
         return OpenRouterRouter(
+            pace_seconds=min(pace_seconds, 2.0),
+            max_retries=max_retries,
+            on_status=on_status,
+            api_keys=openrouter_api_keys or api_keys,
+            quota_state=quota_state,
+            selected_models=selected_openrouter_models,
+        )
+    if prov in ("auto", "hybrid", "both"):
+        gem = GeminiRouter(
             pace_seconds=pace_seconds,
             max_retries=max_retries,
             on_status=on_status,
             api_keys=api_keys,
+            allow_env_keys=allow_env_keys,
             quota_state=quota_state,
+            selected_models=selected_models,
         )
-    # Default: Gemini
+        orr = OpenRouterRouter(
+            pace_seconds=min(pace_seconds, 2.0),
+            max_retries=max_retries,
+            on_status=on_status,
+            api_keys=openrouter_api_keys,
+            quota_state=quota_state,
+            selected_models=selected_openrouter_models,
+        )
+        return HybridRouter(gem, orr, on_status=on_status)
     return GeminiRouter(
         pace_seconds=pace_seconds,
         max_retries=max_retries,
@@ -664,4 +787,5 @@ def create_router(
         api_keys=api_keys,
         allow_env_keys=allow_env_keys,
         quota_state=quota_state,
+        selected_models=selected_models,
     )

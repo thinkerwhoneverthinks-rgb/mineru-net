@@ -49,6 +49,8 @@ from telegram_bot.constants import (
     QUOTA_STATE_PREFIX,
     SELECTABLE_CROPPERS,
     SELECTABLE_MODELS,
+    SELECTABLE_OPENROUTER_MODELS,
+    SELECTABLE_PROVIDERS,
     cropper_label,
     decode_models_state,
     decode_quota_state,
@@ -94,6 +96,10 @@ def _env_gemini_keys() -> list[str]:
     return parse_api_keys(
         ",".join(p for p in (os.environ.get("GEMINI_API_KEY") or "", os.environ.get("GOOGLE_API_KEY") or "") if p.strip())
     )
+
+
+def _env_openrouter_keys() -> list[str]:
+    return parse_api_keys(os.environ.get("OPENROUTER_API_KEY") or "")
 
 
 def _encryption_secret() -> str:
@@ -247,6 +253,9 @@ class BotState:
         self.v3_sessions: dict[int, dict[str, Any]] = {}
         self.user_allen_mode: dict[int, str | None] = {}
         self.user_allen_dpi: dict[int, int] = {}
+        self.user_provider: dict[int, str] = {}
+        self.user_or_keys: dict[int, list[str]] = {}
+        self.user_or_models: dict[int, list[str]] = {}
         self.allen_sessions: dict[int, dict[str, Any]] = {}
         self.user_output_mode: dict[int, str] = {}
         self.user_pending_name: dict[int, str] = {}
@@ -276,6 +285,15 @@ class BotState:
 
     def get_allen_dpi(self, chat_id: int) -> int:
         return int(self.user_allen_dpi.get(chat_id, 200))
+
+    def get_provider(self, chat_id: int) -> str:
+        return self.user_provider.get(chat_id, "auto")
+
+    def get_or_keys(self, chat_id: int) -> list[str]:
+        return list(self.user_or_keys.get(chat_id) or [])
+
+    def get_or_models(self, chat_id: int) -> list[str]:
+        return list(self.user_or_models.get(chat_id) or [])
 
     def cancel_job(self, job_id: str, chat_id: int) -> tuple[bool, str]:
         if self.active_job and self.active_job.job_id == job_id:
@@ -418,15 +436,17 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     norm_q = normalize_quota_state(quota_state)
     total_today = sum(norm_q["c"].values())
     models_txt = ", ".join(sel_models) if sel_models else "Auto default chain"
+    cur_prov = STATE.get_provider(chat_id)
+    has_or = bool(STATE.get_or_keys(chat_id) or _env_openrouter_keys())
     await update.message.reply_text(
         "👋 *Minerunet Gemini Bot*\n\n"
-        f"• Key: *{key_status}*\n"
-        f"• Models: `{models_txt}`\n"
+        f"• Gemini key: *{key_status}* · OpenRouter key: *{'Set' if has_or else 'Not set (`/orkey`)'}*\n"
+        f"• Provider: *{cur_prov}* · Models: `{models_txt}`\n"
         f"• Quota today: *{total_today}* calls ({len(norm_q['x'])} exhausted)\n"
         f"• Pipeline: *{cur_mnet}* · Output: *{cur_out}*\n"
         f"• Allen cropper: *{cropper_label(cur_crop)}*\n\n"
         "Send any *PDF* (or a *JSON* from AI chat to build HTML with 0 AI calls).\n"
-        "Commands: `/apikey` `/models` `/quota` `/v4` `/allen` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
+        "Commands: `/model` `/apikey` `/orkey` `/models` `/quota` `/v4` `/allen` `/v3` `/mnet` `/test` `/build` `/crop` `/queue` `/cancel`",
         parse_mode="Markdown",
     )
 
@@ -539,6 +559,131 @@ async def cmd_apikey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         chat_id=chat_id,
         text=f"✅ Saved {len(keys)} Gemini key{'s' if len(keys) != 1 else ''} (encrypted in pin): {masked}\n"
         "Your message was deleted for security.",
+        parse_mode="Markdown",
+    )
+
+
+def _provider_keyboard(chat_id: int) -> InlineKeyboardMarkup:
+    cur_prov = STATE.get_provider(chat_id)
+    sel_or = set(STATE.get_or_models(chat_id))
+    rows: list[list[InlineKeyboardButton]] = []
+    for pkey, plabel in SELECTABLE_PROVIDERS:
+        rows.append([InlineKeyboardButton(f"{'✅ ' if cur_prov == pkey else ''}{plabel}", callback_data=f"prov:set:{pkey}")])
+    rows.append([InlineKeyboardButton("── OpenRouter :free Vision Models ──", callback_data="prov:noop")])
+    for mkey, mlabel in SELECTABLE_OPENROUTER_MODELS:
+        prefix = "✅ " if (mkey in sel_or or (not sel_or)) else "⬜ "
+        rows.append([InlineKeyboardButton(f"{prefix}{mlabel}", callback_data=f"prov:or:{mkey}")])
+    rows.append([
+        InlineKeyboardButton("🔄 Reset OR Defaults", callback_data="prov:orreset"),
+        InlineKeyboardButton("✨ Gemini Models", callback_data="prov:togem"),
+    ])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Switch AI provider between Auto (Gemini -> OpenRouter :free), Gemini, and OpenRouter :free."""
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip().lower() if context.args else ""
+    if arg in ("gemini", "g"):
+        STATE.user_provider[chat_id] = "gemini"
+        await update.message.reply_text("✅ Provider set to *Gemini Only*.", parse_mode="Markdown")
+        return
+    if arg in ("openrouter", "or", "free"):
+        STATE.user_provider[chat_id] = "openrouter"
+        await update.message.reply_text(
+            "✅ Provider set to *OpenRouter `:free` Only*.\n"
+            "Make sure your key is set via `/orkey YOUR_KEY` (or `OPENROUTER_API_KEY` env).",
+            parse_mode="Markdown",
+        )
+        return
+    if arg in ("auto", "both", "hybrid"):
+        STATE.user_provider[chat_id] = "auto"
+        await update.message.reply_text("✅ Provider set to *Auto (Gemini → OpenRouter `:free` fallback)*.", parse_mode="Markdown")
+        return
+    cur = STATE.get_provider(chat_id)
+    has_or = bool(STATE.get_or_keys(chat_id) or _env_openrouter_keys())
+    await update.message.reply_text(
+        f"🤖 *AI Provider & Free Model Switcher*\n"
+        f"• Current provider: *{cur}*\n"
+        f"• OpenRouter key: *{'✅ Set' if has_or else '❌ Not set (use /orkey YOUR_KEY)'}*\n"
+        "• Strictly `:free` vision models only (non-free models are hard-blocked).\n\n"
+        "Tap to switch provider or toggle OpenRouter `:free` models:",
+        parse_mode="Markdown",
+        reply_markup=_provider_keyboard(chat_id),
+    )
+
+
+async def handle_provider_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.data:
+        return
+    await query.answer()
+    chat_id = query.message.chat_id if query.message else 0
+    parts = query.data.split(":", 2)
+    act = parts[1] if len(parts) > 1 else ""
+    if act == "noop":
+        return
+    if act == "set" and len(parts) > 2:
+        STATE.user_provider[chat_id] = parts[2]
+        await query.edit_message_reply_markup(reply_markup=_provider_keyboard(chat_id))
+        return
+    if act == "or" and len(parts) > 2:
+        mkey = parts[2]
+        cur_list = STATE.get_or_models(chat_id)
+        if not cur_list:
+            cur_list = [k for k, _ in SELECTABLE_OPENROUTER_MODELS]
+        if mkey in cur_list:
+            if len(cur_list) > 1:
+                cur_list.remove(mkey)
+        else:
+            cur_list.append(mkey)
+        STATE.user_or_models[chat_id] = cur_list
+        await query.edit_message_reply_markup(reply_markup=_provider_keyboard(chat_id))
+        return
+    if act == "orreset":
+        STATE.user_or_models[chat_id] = []
+        await query.edit_message_reply_markup(reply_markup=_provider_keyboard(chat_id))
+        return
+    if act == "togem":
+        _uk, _enc, _q, sel_models, _pin = await _load_pin_state(context.bot, chat_id)
+        await query.message.reply_text(
+            "Select Gemini model priority:",
+            reply_markup=_models_keyboard(sel_models),
+        )
+        return
+
+
+async def cmd_orkey(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Set or clear OpenRouter API key (deletes the user's message immediately for security)."""
+    if not _is_authorized(update) or not update.message:
+        return
+    chat_id = update.effective_chat.id
+    arg = " ".join(context.args).strip() if context.args else ""
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+    if not arg:
+        cur_k = STATE.get_or_keys(chat_id)
+        has_env = bool(_env_openrouter_keys())
+        status = f"Set ({len(cur_k)} key)" if cur_k else ("Owner env set" if has_env else "Not set")
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=f"🔑 OpenRouter key: *{status}*\nUsage: `/orkey sk-or-...` or `/orkey clear`",
+            parse_mode="Markdown",
+        )
+        return
+    if arg.lower() in ("clear", "off", "delete", "remove"):
+        STATE.user_or_keys.pop(chat_id, None)
+        await context.bot.send_message(chat_id=chat_id, text="🗑 OpenRouter API key cleared.")
+        return
+    keys = parse_api_keys(arg)
+    STATE.user_or_keys[chat_id] = keys
+    await context.bot.send_message(
+        chat_id=chat_id,
+        text=f"✅ Saved {len(keys)} OpenRouter key(s) (`{mask_api_key(keys[0])}`). Message deleted for security!\nUse `/model` to switch to OpenRouter `:free` or Auto fallback.",
         parse_mode="Markdown",
     )
 
@@ -1176,12 +1321,22 @@ async def handle_allen_callback(update: Update, context: ContextTypes.DEFAULT_TY
             uid = update.effective_user.id if update.effective_user else None
             user_keys, _enc, _q, sel_models, _pin = await _load_pin_state(context.bot, chat_id)
             allow_env = _is_owner(uid)
-            if user_keys or (allow_env and _env_gemini_keys()):
+            or_keys = STATE.get_or_keys(chat_id) or (_env_openrouter_keys() if allow_env else [])
+            prov = STATE.get_provider(chat_id)
+            has_gem = bool(user_keys or (allow_env and _env_gemini_keys()))
+            has_or = bool(or_keys)
+            if (prov == "openrouter" and has_or) or (prov == "gemini" and has_gem) or (prov == "auto" and (has_gem or has_or)):
                 try:
-                    from ai_v2.router import GeminiRouter
+                    from ai_v2.router import create_router
 
-                    keys = user_keys if user_keys else _env_gemini_keys()
-                    router = GeminiRouter(api_keys=keys, selected_models=sel_models or None)
+                    router = create_router(
+                        provider=prov,
+                        api_keys=user_keys or None,
+                        openrouter_api_keys=or_keys or None,
+                        allow_env_keys=allow_env,
+                        selected_models=sel_models or None,
+                        selected_openrouter_models=STATE.get_or_models(chat_id) or None,
+                    )
                     sel_img_paths = [
                         Path(crops_map[qn]) for qn in selected if qn in crops_map and Path(crops_map[qn]).is_file()
                     ]
@@ -1201,7 +1356,7 @@ async def handle_allen_callback(update: Update, context: ContextTypes.DEFAULT_TY
                     ])
                     await context.bot.send_message(
                         chat_id=chat_id,
-                        text=f"🤖 Auto-Fix succeeded! Applied *{len(new_patches)}* patch(es) for Q{selected}.",
+                        text=f"🤖 Auto-Fix succeeded ({prov})! Applied *{len(new_patches)}* patch(es) for Q{selected}.",
                         parse_mode="Markdown",
                         reply_markup=kb,
                     )
@@ -1215,7 +1370,8 @@ async def handle_allen_callback(update: Update, context: ContextTypes.DEFAULT_TY
             else:
                 await context.bot.send_message(
                     chat_id=chat_id,
-                    text="⚠️ No Gemini API key set — sending PDF + prompt for manual fix:",
+                    text="⚠️ No matching API key set (`/apikey` or `/orkey`) — sending PDF + prompt for manual fix:",
+                    parse_mode="Markdown",
                 )
 
         # Manual path (also used on API failure fallback!)
@@ -1856,15 +2012,23 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if job_mode == "ai":
         pinned_keys, _enc, _q, _m, _pin = await _load_pin_state(context.bot, chat_id)
         has_env_access = _is_owner(user_id) and bool(_env_gemini_keys())
-        if not pinned_keys and not has_env_access:
+        has_or_access = bool(STATE.get_or_keys(chat_id) or _env_openrouter_keys())
+        prov = STATE.get_provider(chat_id)
+        ok_gem = bool(pinned_keys or has_env_access)
+        if (prov == "gemini" and not ok_gem) or (prov == "openrouter" and not has_or_access) or (prov == "auto" and not (ok_gem or has_or_access)):
             await update.message.reply_text(
-                "🔑 No Gemini API key found.\n"
-                "• Set your own key with `/apikey YOUR_GEMINI_KEY`, OR\n"
-                "• Use `/v4`, `/allen`, `/v3`, or `/mnet` (0 Gemini API calls)!",
+                "🔑 No AI API key found for provider *" + prov + "*.\n"
+                "• Set Gemini with `/apikey YOUR_KEY`, OR OpenRouter with `/orkey sk-or-...`\n"
+                "• Or switch with `/model` / use `/v4`, `/allen`, `/v3`, `/mnet` (0 AI calls)!",
                 parse_mode="Markdown",
             )
             return
-        key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
+        if prov == "openrouter":
+            key_tag = "openrouter:free"
+        elif prov == "auto" and has_or_access:
+            key_tag = (f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env") + "+or:free"
+        else:
+            key_tag = f"pin×{len(pinned_keys)}" if pinned_keys else "owner-env"
     elif job_mode == "allen":
         key_tag = f"allen:{allen_crop}"
     elif job_mode == "v4":
@@ -2000,6 +2164,10 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             cmd.extend(["--chapter", job.chapter_override])
         if selected_models:
             cmd.extend(["--models", ",".join(selected_models)])
+        cmd.extend(["--provider", STATE.get_provider(job.chat_id)])
+        sel_or_models = STATE.get_or_models(job.chat_id)
+        if sel_or_models:
+            cmd.extend(["--or-models", ",".join(sel_or_models)])
 
         env = os.environ.copy()
         env["SKIP_RAPIDOCR"] = "1"
@@ -2008,6 +2176,11 @@ async def _run_job(app: Application, job: PdfJob) -> None:
             env["USER_GEMINI_API_KEYS"] = ",".join(user_keys)
         else:
             env.pop("USER_GEMINI_API_KEYS", None)
+        or_keys = STATE.get_or_keys(job.chat_id)
+        if or_keys:
+            env["USER_OPENROUTER_API_KEYS"] = ",".join(or_keys)
+        else:
+            env.pop("USER_OPENROUTER_API_KEYS", None)
         allow_env = _is_owner(job.user_id)
         env["ALLOW_ENV_GEMINI_KEYS"] = "1" if allow_env else "0"
         if not allow_env:
@@ -2321,6 +2494,8 @@ async def _post_init(app: Application) -> None:
         [
             BotCommand("start", "Intro & current settings"),
             BotCommand("apikey", "Set/view/clear encrypted Gemini API key"),
+            BotCommand("model", "Switch Gemini / OpenRouter :free / Auto"),
+            BotCommand("orkey", "Set/clear OpenRouter API key"),
             BotCommand("models", "Select Gemini models (saved in pin)"),
             BotCommand("quota", "View/reset today's pinned Gemini quota"),
             BotCommand("mnet", "MinerU-only export + AI chat prompt"),
@@ -2387,6 +2562,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("apikey", cmd_apikey))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("orkey", cmd_orkey))
     app.add_handler(CommandHandler("models", cmd_models))
     app.add_handler(CommandHandler("quota", cmd_quota))
     app.add_handler(CommandHandler("mnet", cmd_mnet))
@@ -2398,6 +2575,7 @@ def main() -> None:
     app.add_handler(CommandHandler("crop", cmd_crop))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CallbackQueryHandler(handle_provider_callback, pattern=r"^prov:"))
     app.add_handler(CallbackQueryHandler(handle_models_callback, pattern=r"^mod:"))
     app.add_handler(CallbackQueryHandler(handle_allen_callback, pattern=r"^allen:"))
     app.add_handler(CallbackQueryHandler(handle_v3_callback, pattern=r"^v3:"))

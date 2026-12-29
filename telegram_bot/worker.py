@@ -59,6 +59,8 @@ def main() -> int:
     parser.add_argument("--ak-pdf", default=None, help="Optional separate Answer Key PDF for multi-PDF tests.")
     parser.add_argument("--sol-pdf", default=None, help="Optional separate Solutions PDF for multi-PDF tests.")
     parser.add_argument("--crop-dpi", type=int, default=200, help="Crop DPI for /allen mode (default: 200).")
+    parser.add_argument("--provider", default="auto", choices=["auto", "gemini", "openrouter"], help="AI provider: auto (Gemini -> OpenRouter :free), gemini, or openrouter.")
+    parser.add_argument("--or-models", default="", help="Optional comma-separated OpenRouter :free model list.")
     args = parser.parse_args()
 
     load_dotenv_light(ROOT_DIR / ".env")
@@ -66,8 +68,10 @@ def main() -> int:
     pdf_p = Path(args.pdf_path)
     chapter_title = (args.chapter or "").strip() or derive_chapter_title_from_pdf(pdf_p)
     user_api_keys = parse_api_keys(os.environ.get("USER_GEMINI_API_KEYS"))
+    user_or_keys = parse_api_keys(os.environ.get("USER_OPENROUTER_API_KEYS"))
     allow_env_keys = os.environ.get("ALLOW_ENV_GEMINI_KEYS", "1").strip() != "0"
     selected_models = [m.strip() for m in (args.models or "").split(",") if m.strip()]
+    selected_or_models = [m.strip() for m in (args.or_models or "").split(",") if m.strip()]
 
     try:
         if args.mode == "mnet":
@@ -128,6 +132,9 @@ def main() -> int:
                 output_mode=args.output_mode,
                 ak_pdf_path=Path(args.ak_pdf) if args.ak_pdf else None,
                 sol_pdf_path=Path(args.sol_pdf) if args.sol_pdf else None,
+                provider=args.provider,
+                openrouter_api_keys=user_or_keys or None,
+                selected_openrouter_models=selected_or_models or None,
             )
     except Exception as exc:
         traceback.print_exc()

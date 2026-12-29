@@ -35,6 +35,20 @@ SELECTABLE_MODELS: list[tuple[str, str]] = [
     ("gemini-helium", "Gemini Helium"),
 ]
 
+SELECTABLE_OPENROUTER_MODELS: list[tuple[str, str]] = [
+    ("nvidia/nemotron-3.5-super-vl:free", "Nemotron 3.5 Super VL (1M ctx, vision)"),
+    ("google/gemma-4-31b-it:free", "Gemma 4 31B (262K ctx, vision)"),
+    ("google/gemma-4-26b-a4b-it:free", "Gemma 4 26B A4B (262K ctx, vision)"),
+    ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "Nemotron 3 Nano Omni (256K ctx, vision)"),
+    ("openrouter/free", "OpenRouter Auto Free Router"),
+]
+
+SELECTABLE_PROVIDERS: list[tuple[str, str]] = [
+    ("auto", "Auto (Gemini → OpenRouter :free)"),
+    ("gemini", "Gemini Only"),
+    ("openrouter", "OpenRouter :free Only"),
+]
+
 SELECTABLE_CROPPERS: list[tuple[str, str]] = [
     ("none", "Off (MinerU + Gemini only)"),
     ("old_allen", "Old Allen Cropper"),

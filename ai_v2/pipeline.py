@@ -30,7 +30,7 @@ from ai_v2.v3_draft import (
     draft_to_quizzy_json,
     parse_mineru_to_draft,
 )
-from ai_v2.router import GeminiRouter
+from ai_v2.router import GeminiRouter, create_router
 from ai_v2.sol_ak_parser import (
     merge_ak_and_solutions_into_quizzy,
     parse_answer_key_from_image,
@@ -580,6 +580,9 @@ def run_ai_v2_pipeline(
     output_mode: str = "quizzy",
     ak_pdf_path: Path | None = None,
     sol_pdf_path: Path | None = None,
+    provider: str = "auto",
+    openrouter_api_keys: list[str] | str | None = None,
+    selected_openrouter_models: list[str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     load_dotenv_light(ROOT_DIR / ".env")
@@ -645,19 +648,21 @@ def run_ai_v2_pipeline(
             except OSError:
                 pass
 
-    # Step 2: 3-page batched Gemini extraction with checkpoint/resume & live quota persistence
-    router = GeminiRouter(
+    # Step 2: 3-page batched AI extraction with Gemini / OpenRouter :free routing
+    router = create_router(
+        provider=provider,
         pace_seconds=float(os.environ.get("AI_V2_PACE_SECONDS", "3")),
         on_status=emit,
         api_keys=api_keys,
+        openrouter_api_keys=openrouter_api_keys,
         allow_env_keys=allow_env_keys,
         quota_state=initial_quota,
         selected_models=selected_models,
-        on_quota_change=_flush_quota,
+        selected_openrouter_models=selected_openrouter_models,
     )
     if not router.has_any_provider():
         raise RuntimeError(
-            "No Gemini API key available! Set your own key with /apikey <KEY> (or owner can set GEMINI_API_KEY in env)."
+            "No AI API key available! Set Gemini with /apikey <KEY> or OpenRouter with /orkey <KEY>."
         )
 
     is_partial = False
