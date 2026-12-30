@@ -10,9 +10,9 @@ Use this workflow whenever a user wants to extract a NEET/JEE MCQ PDF into a sta
 ## 1. Choose Input Mode
 
 ### Option A — No API Key Needed (Recommended for Public Users)
-Ask the user to upload **two files**:
-1. The original question PDF (e.g., `chapter.pdf`)
-2. The MinerU output bundle (`*_mineru_bundle.zip` or `*_mineru.json` with images)
+Accept either:
+1. **1 file — P7 Antigravity ZIP** (`*_antigravity.zip`), which already contains `<slug>_content_list.json`, `<slug>_mineru.md`, `images/*`, **and `<slug>.pdf`** — unzip and use everything inside directly!
+2. **2 files — P4 fallback**: the original question PDF (e.g., `chapter.pdf`) **plus** `*_mineru_bundle.zip` (or `*_mineru.json` with images).
 
 ### Option B — Live MinerU OCR (Requires `MINERU_API_KEY`)
 If the user only uploaded the PDF and wants you to run MinerU OCR:
@@ -42,16 +42,22 @@ If the user only uploaded the PDF and wants you to run MinerU OCR:
 - **Answer Key**:
   - Cross-check every question's answer key entry (`ak`) against the PDF's Answer Key page (and its cropped image if present).
   - When calling `draft_to_quizzy_json()`, pass `ak_map` values as **integers** (`0`=A, `1`=B, `2`=C, `3`=D) — never strings — so every question's `correct` field is populated.
+- **Solutions / Explanations (when present in the PDF)**:
+  - If the PDF contains printed **Hints / Explanations / Solutions** (after the Answer Key or in a separate Solutions PDF), extract each solution verbatim into that question's `explanation` field — keep clean LaTeX (`$...$`), `<br>` between steps, and HTML `<table>` / inline SVGs if the solution has one.
+  - Never mix unrelated running headers/footers into `explanation`, and never fabricate solutions when the PDF doesn't include them (leave `explanation: ""` unless the user explicitly asks you to write solutions).
 
 ## 3. Build & Verify Standalone HTML + ZIP
 
+Always emit **standard Quizzy JSON** as the single source of truth (compatible with both Quizzy and Custom Test via `quizzy_json_to_custom_test_data()` and the Telegram bot's `/build`).
+- If the user asks for `"test"` / `"custom test"`, render Custom Test HTML (`write_custom_test_html()`); otherwise default to Quizzy HTML (`write_question_cafe_html()`).
+
 Use `build_from_json_pipeline()` from `ai_v2/pipeline.py` (or `draft_to_quizzy_json()` + `write_question_cafe_html()` / `write_custom_test_html()` + `_build_zip()` when working from an existing MinerU bundle) to embed images and generate:
-- `<slug>.json`
+- `<slug>.json` (standard Quizzy JSON)
 - `<slug>.html` (standalone single-file quiz/test with MathJax 3 CDN)
 - `<slug>.zip` (bundle with JSON, HTML, and assets)
 
 Before replying, run `_run_local_quality_checks()` (or equivalent) on the generated `.json` and `.html`:
-- Confirm **total Q#s**, **0 missing/duplicate Q#s**, **AK populated (`correct in (0, 1, 2, 3)`)**, **4 valid options (or option images)** per question, **0 leftover `\_` blanks**, **embedded SVG & raster counts**, **stem tables (Type A)**, **option-matrix tables (Type B)** with **`opt_table_last: OK`**, and **per-option tables (Type C)**.
+- Confirm **total Q#s**, **0 missing/duplicate Q#s**, **AK populated (`correct in (0, 1, 2, 3)`)**, **4 valid options (or option images)** per question, **0 leftover `\_` blanks**, **solutions/explanations count**, **embedded SVG & raster counts**, **stem tables (Type A)**, **option-matrix tables (Type B)** with **`opt_table_last: OK`**, and **per-option tables (Type C)**.
 - Remind the user to download and open the `.html` in a normal browser with internet access so MathJax 3 renders `$ ... $` LaTeX cleanly (offline/in-app previews block the CDN script and show raw `$ ... $`).
 
 ## 4. Present Compact Audit Summary Table
@@ -62,6 +68,7 @@ Finish by giving the user:
   - Total questions extracted & missing Q#s
   - Topic count & topic names
   - Answer Key coverage & any missing/flagged Q#s
+  - Solutions / Explanations coverage (`X / total` or `None in PDF`)
   - Blanks check (0 leftover `\_`) & multi-statement `<br>` formatting
   - **Stem tables (Type A)**, **Option-matrix tables (Type B)**, **Per-option tables (Type C)**, and **`Opt. Table Last`** status (`OK` / flagged Q#s)
   - Image questions (inline SVGs vs cropped raster images)

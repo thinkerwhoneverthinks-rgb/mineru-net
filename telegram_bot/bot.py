@@ -465,6 +465,7 @@ def _control_panel_text(chat_id: int, has_gem: bool, has_or: bool, quota_today: 
         "p4": "P4 · MinerU Export (0 AI)",
         "p5": "P5 · Direct (Raw MinerU + PDF → JSON)",
         "p6": "P6 · Full AI (Legacy, high quota)",
+        "p7": "P7 · Antigravity (MinerU + PDF in 1 ZIP)",
     }
     prov_label = {
         "auto": "Auto (Gemini → OR :free)",
@@ -515,6 +516,7 @@ def _control_panel_keyboard(chat_id: int, has_gem: bool, has_or: bool) -> Inline
         [_p("auto", "Auto"), _p("gemini", "Gemini"), _p("openrouter", "OR :free"), _p("chat", "Chat")],
         [_pl("p1", "P1 Hybrid"), _pl("p2", "P2 Check"), _pl("p3", "P3 Allen")],
         [_pl("p4", "P4 MinerU"), _pl("p5", "P5 Direct"), _pl("p6", "P6 Full AI")],
+        [_pl("p7", "🛸 P7 Antigravity (1 ZIP)")],
         [
             InlineKeyboardButton(f"{'✅ ' if out == 'quizzy' else ''}📚 Chapter", callback_data="pan:out:quizzy"),
             InlineKeyboardButton(f"{'✅ ' if out == 'test' else ''}🧪 Test", callback_data="pan:out:test"),
@@ -651,7 +653,10 @@ async def _send_rich_help(target_msg: Any) -> None:
         "so the AI writes the complete JSON directly (no Python draft, no rebox/verify loops).</blockquote>\n"
         "<blockquote expandable><b>P6 · Full AI (Legacy · High Quota)</b>\n"
         "Original end-to-end AI pipeline (~12–30+ API calls/PDF). Resumes from the <b>exact stopped page</b> when switching models/providers — never restarts from page 1! "
-        "Only saves partial progress if all providers exhaust.</blockquote>\n\n"
+        "Only saves partial progress if all providers exhaust.</blockquote>\n"
+        "<blockquote expandable><b>P7 · Antigravity (1 ZIP · 0 AI calls)</b>\n"
+        "Runs only MinerU and sends <b>1 ZIP</b> containing MinerU results (<code>content_list.json</code>, <code>.md</code>, <code>images/*</code>) "
+        "<b>plus the original PDF itself</b>. If the combined ZIP exceeds the upload limit (2 GB / Bot API cap), it automatically falls back to sending just the MinerU-only ZIP like P4.</blockquote>\n\n"
         "<i>Tip: Sending a final <code>.json</code> back anytime builds standalone HTML immediately (0 AI calls).</i>",
         parse_mode="HTML",
     )
@@ -2193,6 +2198,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         job_mode = "mnet"
     elif _active_pipeline_id(chat_id) == "p5" or raw_caption.lower() in ("p5", "direct"):
         job_mode = "p5"
+    elif _active_pipeline_id(chat_id) == "p7" or raw_caption.lower() in ("p7", "antigravity", "ag"):
+        job_mode = "p7"
     else:
         job_mode = "ai"
 
@@ -2447,6 +2454,45 @@ async def _run_job(app: Application, job: PdfJob) -> None:
                     await _send_doc(app.bot, job.chat_id, fp, it["caption"])
             await app.bot.send_message(chat_id=job.chat_id, text=res["compact_summary"])
             await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ MinerU Done: {job.file_name}")
+            return
+
+        if res.get("mode") == "antigravity_pack":
+            zp = Path(res["zip_path"])
+            fallback_zp = Path(res["fallback_zip_path"]) if res.get("fallback_zip_path") else None
+            sent_fallback = False
+            try:
+                cap = (
+                    f"🛸 {res['chapter']} — Antigravity ZIP (MinerU + PDF)"
+                    if res.get("includes_pdf")
+                    else f"📦 {res['chapter']} — MinerU Bundle ZIP (fallback)"
+                )
+                await _send_doc(app.bot, job.chat_id, zp, cap)
+            except Exception as send_exc:
+                err_low = str(send_exc).lower()
+                if (
+                    fallback_zp
+                    and fallback_zp.is_file()
+                    and fallback_zp != zp
+                    and any(k in err_low for k in ("too big", "413", "entity too large", "file is too big"))
+                ):
+                    await _send_doc(
+                        app.bot,
+                        job.chat_id,
+                        fallback_zp,
+                        f"📦 {res['chapter']} — MinerU Bundle ZIP (PDF excluded: upload cap)",
+                    )
+                    sent_fallback = True
+                else:
+                    raise
+            summary_msg = res["compact_summary"]
+            if sent_fallback:
+                summary_msg = (
+                    f"🛸 P7 Antigravity Pack: {res['chapter']} ({res.get('elapsed_text', '')})\n"
+                    "Telegram rejected the combined PDF + MinerU ZIP (over upload cap), so I sent the MinerU-only ZIP like P4.\n"
+                    "Upload this ZIP + your original PDF to Antigravity with the repo link!"
+                )
+            await app.bot.send_message(chat_id=job.chat_id, text=summary_msg)
+            await _safe_edit(app, job.chat_id, job.status_message_id, f"✅ P7 Antigravity Done: {job.file_name}")
             return
 
         if res.get("mode") == "v4_hybrid":

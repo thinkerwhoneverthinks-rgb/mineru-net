@@ -1123,9 +1123,14 @@ def _load_mineru_data(ocr_dir: Path | None) -> tuple[Any | None, str | None]:
     return raw_cl, raw_md
 
 
-def _build_mineru_bundle_zip(ocr_dir: Path | None, dst_zip: Path, slug: str) -> bool:
-    """Create ONE zip holding MinerU images + .md + raw content_list.json.
-    `/build` extracts images/* from this zip automatically and ignores .md/.json."""
+def _build_mineru_bundle_zip(
+    ocr_dir: Path | None,
+    dst_zip: Path,
+    slug: str,
+    include_pdf: Path | None = None,
+) -> bool:
+    """Create ONE zip holding MinerU images + .md + raw content_list.json (+ optional source PDF for P7).
+    `/build` extracts images/* from this zip automatically and ignores .md/.json/.pdf."""
     if ocr_dir is None or not ocr_dir.is_dir():
         return False
     added = 0
@@ -1145,6 +1150,9 @@ def _build_mineru_bundle_zip(ocr_dir: Path | None, dst_zip: Path, slug: str) -> 
                 if img.is_file():
                     zf.write(img, arcname=f"images/{img.name}")
                     added += 1
+        if include_pdf is not None and include_pdf.is_file():
+            zf.write(include_pdf, arcname=f"{slug}.pdf")
+            added += 1
     if added == 0:
         try:
             dst_zip.unlink()
@@ -2780,6 +2788,108 @@ def run_p5_direct_mineru_ai_pipeline(
         "compact_summary_html": summary_html,
         "compact_summary": f"⚡ P5 Direct Done: {chapter_title} ({len(ordered_qs)} Qs · {len(topics)} topics · {router.format_usage_line()})",
     }
+
+
+def run_antigravity_pack_pipeline(
+    pdf_path: Path,
+    work_dir: Path,
+    chapter_title: str,
+    on_status: Callable[[str], None] | None = None,
+    output_mode: str = "quizzy",
+    max_zip_bytes: int = 2 * 1024 * 1024 * 1024,
+) -> dict[str, Any]:
+    """P7 · Antigravity: run ONLY MinerU and return 1 zip containing MinerU results + original PDF.
+    If the combined zip exceeds max_zip_bytes (default 2 GB), fall back to the MinerU-only bundle zip (like P4)."""
+    t0 = time.time()
+    load_dotenv_light(ROOT_DIR / ".env")
+    os.environ.setdefault("SKIP_RAPIDOCR", "1")
+    pdf_path = pdf_path.resolve()
+    ocr_root = work_dir / "ocr"
+    export_dir = work_dir / "antigravity_export"
+    ocr_root.mkdir(parents=True, exist_ok=True)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    def emit(msg: str) -> None:
+        print(msg, flush=True)
+        if on_status:
+            try:
+                on_status(msg)
+            except Exception:
+                pass
+
+    emit(f"⏳ [P7 Antigravity] Extracting `{pdf_path.name}` with MinerU...")
+    ocr_dir = ocr_root / pdf_path.stem
+    parse_cmd = [
+        sys.executable,
+        str(ROOT_DIR / "parse_mineru.py"),
+        str(pdf_path),
+        "--model-version",
+        "vlm",
+        "--ocr",
+        "true",
+        "--output-dir",
+        str(ocr_root),
+        "--optimize-dpi",
+        "0",
+        "--per-file",
+        "--prefer-chunks",
+        "--chunk-max-pages",
+        "1",
+    ]
+    proc = subprocess.run(parse_cmd, cwd=str(ROOT_DIR), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"MinerU failed with exit code {proc.returncode}")
+
+    slug = slugify(chapter_title)
+    mineru_only_zip = export_dir / f"{slug}_mineru_bundle.zip"
+    has_mineru_only = _build_mineru_bundle_zip(ocr_dir, mineru_only_zip, slug)
+    if not has_mineru_only:
+        raise RuntimeError("MinerU produced no output files to bundle.")
+
+    full_zip = export_dir / f"{slug}_antigravity.zip"
+    has_full = _build_mineru_bundle_zip(ocr_dir, full_zip, slug, include_pdf=pdf_path)
+
+    exceeded_limit = False
+    chosen_zip = full_zip
+    if not has_full or full_zip.stat().st_size > max_zip_bytes:
+        exceeded_limit = True
+        chosen_zip = mineru_only_zip
+        if full_zip.is_file():
+            try:
+                full_zip.unlink()
+            except OSError:
+                pass
+
+    elapsed_text = _format_elapsed(time.time() - t0)
+    size_mb = chosen_zip.stat().st_size / (1024 * 1024)
+    if exceeded_limit:
+        summary = (
+            f"🛸 P7 Antigravity Pack: {chapter_title} ({elapsed_text})\n"
+            f"Combined PDF + MinerU ZIP exceeded the 2 GB limit, so sending MinerU-only bundle ({size_mb:.1f} MB) like P4.\n"
+            "Upload this ZIP + your original PDF to Antigravity and paste the repo link!"
+        )
+    else:
+        summary = (
+            f"🛸 P7 Antigravity Pack Ready: {chapter_title} ({elapsed_text} · {size_mb:.1f} MB)\n"
+            "Contains: MinerU content_list.json + .md + images/* + original PDF.\n"
+            "Upload this 1 ZIP to Antigravity (with the repo link) — no extra prompt needed!"
+        )
+
+    return {
+        "ok": True,
+        "mode": "antigravity_pack",
+        "output_mode": output_mode,
+        "chapter": chapter_title,
+        "slug": slug,
+        "zip_path": str(chosen_zip),
+        "fallback_zip_path": str(mineru_only_zip),
+        "includes_pdf": not exceeded_limit,
+        "exceeded_limit": exceeded_limit,
+        "size_mb": round(size_mb, 2),
+        "elapsed_text": elapsed_text,
+        "compact_summary": summary,
+    }
+
 
 
 

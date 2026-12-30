@@ -12,6 +12,7 @@ Convert NEET/JEE MCQ PDFs into standalone **Quizzy** or **Custom Test** HTML + Z
 | **P4 · MinerU** | `mineru_only` | Raw MinerU bundle + chunked PDF/JSON for manual Gemini chat | None |
 | **P5 · Direct** | `p5` | Raw MinerU output + PDF page PNGs sent in 6-page chunks straight to AI | Low (~2–3 calls/PDF) |
 | **P6 · Full AI** | `ai` | Legacy full multi-stage AI pipeline (extract, rebox, SVG, verify) | High |
+| **P7 · Antigravity** | `p7` | MinerU bundle + original PDF in **1 ZIP** (falls back to MinerU-only ZIP if > 2 GB / upload cap) | None |
 
 > **OpenRouter safety:** Only models ending in `:free` (and `openrouter/free`) are allowed in `OpenRouterRouter`.
 
